@@ -263,19 +263,19 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     while (messageList.hasNext()) {
                         val entry = messageList.next()
                         val msg = entry?.message ?: ""
-                        val levelCode = entry?.level ?: 2
-                        // In libbox: 0 = trace, 1 = debug, 2 = info, 3 = warn, 4 = error, 5 = fatal, 6 = panic
+                        // In sing-box (logrus): 0 = panic, 1 = fatal, 2 = error, 3 = warn, 4 = info, 5 = debug, 6 = trace
+                        val levelCode = entry?.level ?: 4
                         val isRealErr = (msg.contains("ERROR[") || msg.contains("FATAL") || msg.contains("PANIC") ||
                                 (msg.contains("ERROR") && !msg.contains("NOERROR")))
                         val isWarn = msg.contains("WARN")
-                        if (levelCode < 2 && !isRealErr && !isWarn) {
+                        if (levelCode >= 5 && !isRealErr && !isWarn) {
                             continue
                         }
                         if (msg.isNotBlank()) {
                             val structuredLevel = when {
-                                levelCode >= 4 || isRealErr -> "error"
+                                levelCode <= 2 || isRealErr -> "error"
                                 levelCode == 3 || isWarn -> "warn"
-                                levelCode < 2 -> "debug"
+                                levelCode >= 5 -> "debug"
                                 else -> "info"
                             }
                             VpnEvents.log("box", msg, level = structuredLevel)

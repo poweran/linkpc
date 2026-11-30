@@ -37,6 +37,12 @@ object VpnEvents {
 
     private val ansiRegex = Regex("\u001B\\[[0-9;?]*[A-Za-z]")
     private val legacyLineRegex = Regex("^\\[([^\\]]+)\\](?:\\[([^\\]]+)\\])?\\s*(.*)$")
+    private val singBoxPrefixRegex = Regex(
+        "^(?:[+-]\\d{4}\\s+\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\s+)?(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|PANIC)(?:\\[(\\d+)\\])?\\s*(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val singBoxConnRegex = Regex("^\\[(\\d+)\\s+([^\\]]+)\\]\\s*(.*)$")
+    private val singBoxComponentRegex = Regex("^([a-zA-Z0-9_/-]+(?:\\[[^\\]]+\\])?):\\s+(.*)$")
 
     private val flushLogsRunnable = Runnable {
         isFlushScheduled = false
@@ -133,18 +139,43 @@ object VpnEvents {
         level: String = "info",
         fields: Map<String, Any?>? = null
     ) {
-        val cleanMsg = message.replace(ansiRegex, "").trim()
+        var cleanMsg = message.replace(ansiRegex, "").trim()
         if (cleanMsg.isEmpty()) return
 
         val normalizedTag = if (tag.equals("Error", ignoreCase = true)) "Service" else tag.trim().ifEmpty { "App" }
-        val normalizedLevel = normalizeLevel(level, tag, cleanMsg)
-        val category = inferCategory(normalizedTag, cleanMsg)
-        val ts = isoUtcFormat.get()?.format(Date()) ?: ""
-
         val cleanFields = mutableMapOf<String, Any>()
         fields?.forEach { (k, v) ->
             if (v != null) cleanFields[k] = v
         }
+
+        var explicitLevel = level
+        val sbMatch = singBoxPrefixRegex.matchEntire(cleanMsg)
+        if (sbMatch != null) {
+            explicitLevel = sbMatch.groupValues[1]
+            val sbTick = sbMatch.groupValues[2]
+            if (sbTick.isNotEmpty()) {
+                cleanFields.putIfAbsent("tick", sbTick)
+            }
+            cleanMsg = sbMatch.groupValues[3].trim()
+        }
+
+        if (normalizedTag.equals("box", ignoreCase = true) || sbMatch != null) {
+            val connMatch = singBoxConnRegex.matchEntire(cleanMsg)
+            if (connMatch != null) {
+                cleanFields.putIfAbsent("conn", connMatch.groupValues[1])
+                cleanFields.putIfAbsent("elapsed", connMatch.groupValues[2])
+                cleanMsg = connMatch.groupValues[3].trim()
+            }
+            val compMatch = singBoxComponentRegex.matchEntire(cleanMsg)
+            if (compMatch != null) {
+                cleanFields.putIfAbsent("component", compMatch.groupValues[1])
+                cleanMsg = compMatch.groupValues[2].trim()
+            }
+        }
+
+        val normalizedLevel = normalizeLevel(explicitLevel, tag, cleanMsg, hasExplicitPrefix = sbMatch != null)
+        val category = inferCategory(normalizedTag, cleanMsg)
+        val ts = isoUtcFormat.get()?.format(Date()) ?: ""
 
         val entry = linkedMapOf<String, Any>(
             "ts" to ts,
@@ -247,11 +278,17 @@ object VpnEvents {
         }
     }
 
-    private fun normalizeLevel(rawLevel: String, tag: String, msg: String): String {
+    private fun normalizeLevel(
+        rawLevel: String,
+        tag: String,
+        msg: String,
+        hasExplicitPrefix: Boolean = false
+    ): String {
         val l = rawLevel.trim().lowercase(Locale.US)
         if (l == "error" || l == "err" || l == "fatal" || l == "panic") return "error"
         if (l == "warn" || l == "warning") return "warn"
         if (l == "debug" || l == "trace") return "debug"
+        if (hasExplicitPrefix && l == "info") return "info"
 
         if (tag.equals("Error", ignoreCase = true)) return "error"
         val lower = msg.lowercase(Locale.US)

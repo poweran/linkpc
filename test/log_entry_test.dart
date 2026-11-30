@@ -47,6 +47,22 @@ void main() {
       expect(entry.tag, 'box');
     });
 
+    test('corrects sing-box INFO prefix in JSON map even if stored level was error', () {
+      const jsonLine =
+          '{"ts":"2026-11-30T15:33:26.883Z","level":"error","category":"core","tag":"box","msg":"INFO[0016] [4289145957 2ms] router: found package name: com.google.android.gsf, com.google.android.gms"}';
+
+      final entry = LogEntry.parse(jsonLine);
+
+      expect(entry.level, LogLevel.info);
+      expect(entry.category, LogCategory.core);
+      expect(entry.tag, 'box');
+      expect(entry.fields['tick'], '0016');
+      expect(entry.fields['conn'], '4289145957');
+      expect(entry.fields['elapsed'], '2ms');
+      expect(entry.fields['component'], 'router');
+      expect(entry.message, 'found package name: com.google.android.gsf, com.google.android.gms');
+    });
+
     test('parses legacy bracketed SpeedTest log string', () {
       final entry = LogEntry.parse('[SpeedTest]: Ошибка скачивания https://example.com -> timeout');
 

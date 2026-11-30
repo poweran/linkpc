@@ -228,7 +228,20 @@ class LogEntry {
     }
 
     var msg = rawMsg;
-    if (tag.toLowerCase() == 'box' && !fields.containsKey('component')) {
+    final sbMatch = _singBoxPrefixRegex.firstMatch(msg);
+    if (sbMatch != null) {
+      final sbLevel = sbMatch.group(2);
+      final sbTick = sbMatch.group(3);
+      final sbRest = sbMatch.group(4)?.trim() ?? '';
+
+      if (sbLevel != null) {
+        level = LogLevel.fromString(sbLevel);
+      }
+      if (sbTick != null && sbTick.isNotEmpty) {
+        fields.putIfAbsent('tick', () => sbTick);
+      }
+      msg = _extractSingBoxContext(sbRest, fields);
+    } else if (tag.toLowerCase() == 'box' && !fields.containsKey('component')) {
       msg = _extractSingBoxContext(msg, fields);
     }
 
