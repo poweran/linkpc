@@ -254,6 +254,64 @@ class VpnService {
     _logsController.add(messages.last);
   }
 
+  static const List<String> _smartDirectDomainSuffixes = [
+    ".ru", ".su", ".рф", ".xn--p1ai",
+    "vless.linkpc.net",
+    "gosuslugi.ru", "sberbank.ru", "sber.ru", "sberbank.com", "tbank.ru", "tinkoff.ru",
+    "vtb.ru", "alfabank.ru", "raiffeisen.ru", "gazprombank.ru", "open.ru", "psbank.ru",
+    "sovcombank.ru", "rshb.ru", "cbr.ru", "nalog.gov.ru", "nalog.ru", "mos.ru", "spb.ru",
+    "mir-pay.ru", "nspk.ru", "qiwi.com", "yoomoney.ru",
+    "vk.com", "vk.me", "vk.ru", "vkvideo.ru", "vkplay.ru", "ok.ru",
+    "mail.ru", "my.games", "rambler.ru",
+    "ya.ru", "yandex.ru", "yandex.net", "yandex.com", "yandex.st", "yastatic.net",
+    "yandexcloud.net", "yandex.cloud", "yandex.by", "yandex.kz", "yandex.uz",
+    "yandex.az", "yandex.tm", "yandex.tj", "yandex.md", "yandex.com.tr",
+    "dzen.ru", "kinopoisk.ru",
+    "rutube.ru", "smotrim.ru", "1tv.ru", "kion.ru", "premier.one", "ivi.ru", "okko.tv",
+    "avito.ru", "ozon.ru", "wildberries.ru", "aliexpress.ru", "cdek.ru", "pochta.ru",
+    "mts.ru", "megafon.ru", "beeline.ru", "t2.ru", "tele2.ru", "rostelecom.ru", "dom.ru", "yota.ru",
+    "steampowered.com", "steamcommunity.com", "steamgames.com", "steamusercontent.com",
+    "steamcontent.com", "steamstatic.com", "steam-chat.com", "steamserver.net",
+    "steamdeck.com", "valvesoftware.com", "valve.net", "s.team",
+    "steamcommunity-a.akamaihd.net", "steamcdn-a.akamaihd.net",
+    "epicgames.com", "unrealengine.com", "battle.net", "blizzard.com",
+    "lesta.ru", "tanki.su", "korabli.su", "ea.com", "origin.com", "riotgames.com",
+    "aifory.pro", "aifory.com", "aifory.io", "aifory.net",
+  ];
+
+  static const List<String> _smartDirectDomainKeywords = [
+    "gosuslugi", "sberbank", "sber", "tinkoff", "tbank", "vtb", "alfabank",
+    "yandex", "yastatic", "vkontakte", "avito", "kinopoisk", "rutube", "wildberries", "ozon",
+    "steam", "valvesoftware", "lesta", "aifory",
+  ];
+
+  static const List<String> _yandexMusicAndroidPackages = [
+    "ru.yandex.music",
+  ];
+
+  static const List<String> _yandexMusicDesktopProcessNames = [
+    "Яндекс Музыка",
+    "Яндекс Музыка Helper",
+    "Яндекс Музыка Helper (Renderer)",
+    "Яндекс Музыка Helper (GPU)",
+    "Яндекс Музыка Helper (Plugin)",
+    "Yandex Music",
+    "Yandex Music Helper",
+    "Yandex Music Helper (Renderer)",
+    "Yandex Music Helper (GPU)",
+    "Yandex Music Helper (Plugin)",
+    "Яндекс Музыка.exe",
+    "Yandex Music.exe",
+    "YandexMusic.exe",
+    "yandex-music.exe",
+    "yandex_music.exe",
+    "yandex-music",
+    "yandexmusic",
+  ];
+
+  static const String _yandexMusicProcessPathRegex =
+      r'(?i).*(Яндекс Музыка|Yandex[ _-]?Music|YandexMusic).*';
+
   /// Injects inbounds (mixed proxy 2080 + tun) and routing rules into sing-box config
   static String prepareConfig(String rawConfig, {required String routingMode, bool enableTun = true}) {
     try {
@@ -281,7 +339,7 @@ class VpnService {
       // Must use "gvisor" stack on mobile (Android/iOS) because non-root VpnService cannot use kernel system stack.
       // MTU 1400 is ideal for mobile LTE/5G carriers to avoid outer packet fragmentation.
       if (Platform.isAndroid || Platform.isIOS || (Platform.isMacOS && enableTun)) {
-        inbounds.add({
+        final tunInbound = <String, dynamic>{
           "type": "tun",
           "tag": "tun-in",
           "address": ["172.19.0.1/30"],
@@ -290,7 +348,12 @@ class VpnService {
           "strict_route": false,
           "stack": "gvisor",
           "endpoint_independent_nat": true,
-        });
+        };
+        // Bypass Russian streaming apps on Android directly at TUN level
+        if (Platform.isAndroid && routingMode == AppConstants.routeModeSmart) {
+          tunInbound["exclude_package"] = _yandexMusicAndroidPackages;
+        }
+        inbounds.add(tunInbound);
       }
 
       map['inbounds'] = inbounds;
@@ -301,6 +364,7 @@ class VpnService {
       dns['strategy'] = 'ipv4_only';
       dns['independent_cache'] = true;
       final dnsServers = (dns['servers'] as List<dynamic>?) ?? [];
+      String? directDnsTag;
       for (final srv in dnsServers) {
         if (srv is Map) {
           if (srv['detour'] == 'direct') {
@@ -314,19 +378,45 @@ class VpnService {
             srv['type'] = 'udp';
             srv.remove('path');
           }
+          final tag = srv['tag']?.toString();
+          final server = srv['server']?.toString();
+          final address = srv['address']?.toString();
+          if (directDnsTag == null &&
+              tag != null &&
+              tag.isNotEmpty &&
+              (tag == 'dns-direct' ||
+                  tag == 'direct' ||
+                  server == '77.88.8.8' ||
+                  address == '77.88.8.8')) {
+            directDnsTag = tag;
+          }
         }
+      }
+      if (routingMode == AppConstants.routeModeSmart && directDnsTag != null) {
+        final dnsRules = (dns['rules'] as List<dynamic>?) ?? [];
+        final hasSmartDnsRule = dnsRules.any((r) =>
+            r is Map &&
+            r['domain_suffix'] is List &&
+            (r['domain_suffix'] as List).contains('yastatic.net'));
+        if (!hasSmartDnsRule) {
+          final anyIdx = dnsRules.indexWhere((r) => r is Map && r['outbound'] == 'any');
+          final dnsInsertIdx = anyIdx >= 0 ? anyIdx + 1 : 0;
+          dnsRules.insert(dnsInsertIdx, {
+            "domain_suffix": _smartDirectDomainSuffixes,
+            "server": directDnsTag,
+          });
+          dnsRules.insert(dnsInsertIdx + 1, {
+            "domain_keyword": _smartDirectDomainKeywords,
+            "server": directDnsTag,
+          });
+        }
+        dns['rules'] = dnsRules;
       }
       map['dns'] = dns;
 
       final route = (map['route'] as Map<String, dynamic>?) ?? {};
       route['auto_detect_interface'] = true;
       final rules = (route['rules'] as List<dynamic>?) ?? [];
-
-      // Ensure action: sniff is enabled in routing rules
-      bool hasSniff = rules.any((r) => r is Map && r['action'] == 'sniff');
-      if (!hasSniff) {
-        rules.insert(0, {"action": "sniff"});
-      }
 
       // Reject IPv6 traffic instantly with TCP RST instead of dropping into a blackhole,
       // so dual-stack mobile browsers (Happy Eyeballs RFC 8305) immediately connect via IPv4 tunnel
@@ -336,17 +426,24 @@ class VpnService {
         "action": "reject"
       });
 
+      // Ensure action: sniff is enabled immediately after IPv6 rejection so domain/protocol rules can match
+      final existingSniffIdx = rules.indexWhere((r) => r is Map && r['action'] == 'sniff');
+      final Map<String, dynamic> sniffRule = existingSniffIdx >= 0
+          ? Map<String, dynamic>.from(rules.removeAt(existingSniffIdx) as Map)
+          : <String, dynamic>{"action": "sniff"};
+      rules.insert(1, sniffRule);
+
       // Ensure DNS hijacking for TUN / transparent proxying so that DNS queries
       // entering the tunnel are resolved through sing-box's internal DNS engine
-      bool hasHijackDns = rules.any((r) => r is Map && r['action'] == 'hijack-dns');
+      final bool hasHijackDns = rules.any((r) => r is Map && r['action'] == 'hijack-dns');
       if (!hasHijackDns) {
         final sniffIdx = rules.indexWhere((r) => r is Map && r['action'] == 'sniff');
-        final insertIdx = sniffIdx >= 0 ? sniffIdx + 1 : 0;
-        rules.insert(insertIdx, {
+        final dnsInsertIdx = sniffIdx >= 0 ? sniffIdx + 1 : 1;
+        rules.insert(dnsInsertIdx, {
           "protocol": "dns",
           "action": "hijack-dns"
         });
-        rules.insert(insertIdx + 1, {
+        rules.insert(dnsInsertIdx + 1, {
           "port": 53,
           "action": "hijack-dns"
         });
@@ -362,25 +459,28 @@ class VpnService {
         return false;
       });
       final lastDnsIdx = rules.lastIndexWhere((r) => r is Map && (r['action'] == 'hijack-dns' || r['protocol'] == 'dns' || r['port'] == 53));
-      final insertIdx = lastDnsIdx >= 0 ? lastDnsIdx + 1 : rules.length;
-      rules.insert(insertIdx, {
+      final dotInsertIdx = lastDnsIdx >= 0 ? lastDnsIdx + 1 : rules.length;
+      rules.insert(dotInsertIdx, {
         "port": 853,
         "action": "reject"
       });
 
+      // Insert direct routing rules right after DoT rejection (before any catch-all proxy rules)
+      int directInsertIdx = dotInsertIdx + 1;
+
       // Ensure direct DNS IPs bypass the tunnel directly
-      bool hasDirectDnsRule = rules.any((r) => r is Map && r['ip_cidr'] is List && (r['ip_cidr'] as List).contains('77.88.8.8/32'));
+      final bool hasDirectDnsRule = rules.any((r) => r is Map && r['ip_cidr'] is List && (r['ip_cidr'] as List).contains('77.88.8.8/32'));
       if (!hasDirectDnsRule) {
-        rules.add({
+        rules.insert(directInsertIdx++, {
           "ip_cidr": ["77.88.8.8/32", "77.88.8.1/32"],
           "outbound": "direct"
         });
       }
 
       // Ensure private LAN ranges bypass the tunnel directly
-      bool hasPrivateRule = rules.any((r) => r is Map && r['ip_is_private'] == true);
+      final bool hasPrivateRule = rules.any((r) => r is Map && r['ip_is_private'] == true);
       if (!hasPrivateRule) {
-        rules.add({
+        rules.insert(directInsertIdx++, {
           "ip_is_private": true,
           "outbound": "direct"
         });
@@ -397,42 +497,66 @@ class VpnService {
         }
       }
 
-      // Smart Mode: Direct routing for Russian domains, services, banks, games, and infrastructure
+      // Smart Mode: Direct routing for Russian domains, services, banks, games, and Yandex Music app
       if (routingMode == AppConstants.routeModeSmart) {
-        bool hasRuRule = rules.any((r) => r is Map && r['outbound'] == 'direct');
-        if (!hasRuRule) {
-          final lastDnsIdx = rules.lastIndexWhere((r) => r is Map && (r['action'] == 'hijack-dns' || r['protocol'] == 'dns' || r['port'] == 53));
-          final insertIdx = lastDnsIdx >= 0 ? lastDnsIdx + 1 : rules.length;
-          rules.insert(insertIdx, {
-            "domain_suffix": [
-              ".ru", ".su", ".рф", ".xn--p1ai",
-              "vless.linkpc.net",
-              "gosuslugi.ru", "sberbank.ru", "sber.ru", "sberbank.com", "tbank.ru", "tinkoff.ru",
-              "vtb.ru", "alfabank.ru", "raiffeisen.ru", "gazprombank.ru", "open.ru", "psbank.ru",
-              "sovcombank.ru", "rshb.ru", "cbr.ru", "nalog.gov.ru", "nalog.ru", "mos.ru", "spb.ru",
-              "mir-pay.ru", "nspk.ru", "qiwi.com", "yoomoney.ru",
-              "vk.com", "vk.me", "vk.ru", "vkvideo.ru", "vkplay.ru", "ok.ru",
-              "mail.ru", "my.games", "rambler.ru",
-              "ya.ru", "yandex.ru", "yandex.net", "yandex.com", "dzen.ru", "kinopoisk.ru",
-              "rutube.ru", "smotrim.ru", "1tv.ru", "kion.ru", "premier.one", "ivi.ru", "okko.tv",
-              "avito.ru", "ozon.ru", "wildberries.ru", "aliexpress.ru", "cdek.ru", "pochta.ru",
-              "mts.ru", "megafon.ru", "beeline.ru", "t2.ru", "tele2.ru", "rostelecom.ru", "dom.ru", "yota.ru",
-              "steampowered.com", "steamcommunity.com", "steamgames.com", "steamusercontent.com",
-              "steamcontent.com", "steamstatic.com", "steam-chat.com", "steamserver.net",
-              "steamdeck.com", "valvesoftware.com", "valve.net", "s.team",
-              "steamcommunity-a.akamaihd.net", "steamcdn-a.akamaihd.net",
-              "epicgames.com", "unrealengine.com", "battle.net", "blizzard.com",
-              "lesta.ru", "tanki.su", "korabli.su", "ea.com", "origin.com", "riotgames.com",
-              "aifory.pro", "aifory.com", "aifory.io", "aifory.net"
-            ],
+        if (Platform.isAndroid) {
+          final hasPkgRule = rules.any((r) =>
+              r is Map &&
+              r['outbound'] == 'direct' &&
+              r['package_name'] is List &&
+              (r['package_name'] as List).contains('ru.yandex.music'));
+          if (!hasPkgRule) {
+            rules.insert(directInsertIdx++, {
+              "package_name": _yandexMusicAndroidPackages,
+              "outbound": "direct"
+            });
+          }
+        } else if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+          final hasProcRegexRule = rules.any((r) =>
+              r is Map &&
+              r['outbound'] == 'direct' &&
+              r['process_path_regex'] is List &&
+              (r['process_path_regex'] as List).contains(_yandexMusicProcessPathRegex));
+          if (!hasProcRegexRule) {
+            rules.insert(directInsertIdx++, {
+              "process_path_regex": [_yandexMusicProcessPathRegex],
+              "outbound": "direct"
+            });
+          }
+
+          final hasProcNameRule = rules.any((r) =>
+              r is Map &&
+              r['outbound'] == 'direct' &&
+              r['process_name'] is List &&
+              (r['process_name'] as List).contains('Yandex Music'));
+          if (!hasProcNameRule) {
+            rules.insert(directInsertIdx++, {
+              "process_name": _yandexMusicDesktopProcessNames,
+              "outbound": "direct"
+            });
+          }
+        }
+
+        final hasSmartDomainSuffixRule = rules.any((r) =>
+            r is Map &&
+            r['outbound'] == 'direct' &&
+            r['domain_suffix'] is List &&
+            (r['domain_suffix'] as List).contains('yastatic.net'));
+        if (!hasSmartDomainSuffixRule) {
+          rules.insert(directInsertIdx++, {
+            "domain_suffix": _smartDirectDomainSuffixes,
             "outbound": "direct"
           });
-          rules.insert(insertIdx + 1, {
-            "domain_keyword": [
-              "gosuslugi", "sberbank", "sber", "tinkoff", "tbank", "vtb", "alfabank",
-              "yandex", "vkontakte", "avito", "kinopoisk", "rutube", "wildberries", "ozon",
-              "steam", "valvesoftware", "lesta", "aifory"
-            ],
+        }
+
+        final hasSmartDomainKeywordRule = rules.any((r) =>
+            r is Map &&
+            r['outbound'] == 'direct' &&
+            r['domain_keyword'] is List &&
+            (r['domain_keyword'] as List).contains('yastatic'));
+        if (!hasSmartDomainKeywordRule) {
+          rules.insert(directInsertIdx++, {
+            "domain_keyword": _smartDirectDomainKeywords,
             "outbound": "direct"
           });
         }
