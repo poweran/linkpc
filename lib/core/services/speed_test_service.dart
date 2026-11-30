@@ -148,7 +148,9 @@ class SpeedTestService {
       ));
 
       // Фаза 1: Высокоточный замер RTT и Jitter
-      final pingRes = await PingService.measureLatencyAndJitter(probeCount: 3);
+      final pingRes =
+          await PingService.measureLatencyAndJitter(probeCount: 3) ??
+              PingService.lastResult;
       if (_isCancelled || _activeSessionId != sessionId) {
         _reportCancelled(onProgress);
         return null;

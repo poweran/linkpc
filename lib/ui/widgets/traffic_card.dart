@@ -63,22 +63,22 @@ class TrafficCard extends StatelessWidget {
     final effectiveDisplayUpSpeed = (isUpPhase && testUpBytes > 0) ? testUpBytes : upSpeed;
 
     // Real-time effective latency & jitter for Downstream and Upstream:
-    // Prioritize active speed test progress, fallback to last test result, then background auto-probe
+    // Prioritize active speed test progress, then live background probe, fallback to last test result
     final effectiveDownLatency = isTesting && speedTestProgress?.downLatencyMs != null
         ? speedTestProgress!.downLatencyMs
-        : (lastSpeedTestResult?.downLatencyMs ?? downPingMs ?? pingMs);
+        : (downPingMs ?? lastSpeedTestResult?.downLatencyMs ?? pingMs);
 
     final effectiveDownJitter = isTesting && speedTestProgress?.downJitterMs != null
         ? speedTestProgress!.downJitterMs
-        : (lastSpeedTestResult?.downJitterMs ?? downJitterMs ?? jitterMs);
+        : (downJitterMs ?? lastSpeedTestResult?.downJitterMs ?? jitterMs);
 
     final effectiveUpLatency = isTesting && speedTestProgress?.upLatencyMs != null
         ? speedTestProgress!.upLatencyMs
-        : (lastSpeedTestResult?.upLatencyMs ?? upPingMs ?? effectiveDownLatency);
+        : (upPingMs ?? lastSpeedTestResult?.upLatencyMs ?? effectiveDownLatency);
 
     final effectiveUpJitter = isTesting && speedTestProgress?.upJitterMs != null
         ? speedTestProgress!.upJitterMs
-        : (lastSpeedTestResult?.upJitterMs ?? upJitterMs ?? effectiveDownJitter);
+        : (upJitterMs ?? lastSpeedTestResult?.upJitterMs ?? effectiveDownJitter);
 
     return CyberCard(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),

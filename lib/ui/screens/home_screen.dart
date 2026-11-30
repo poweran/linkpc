@@ -52,6 +52,7 @@ class _HomeScreenState extends State<HomeScreen>
   List<String> _recentLogs = [];
   Timer? _pingTimer;
   bool _isPingRunning = false;
+  bool _isSpeedTestRunning = false;
 
   // Measurement condition triggers:
   // 1. Window is active (foreground, focused, not hidden or minimized)
@@ -184,10 +185,12 @@ class _HomeScreenState extends State<HomeScreen>
     if (!mounted) return;
 
     if (_shouldMeasure) {
-      if (_pingTimer == null || !_pingTimer!.isActive) {
-        _startPingTimer();
+      if (!_isSpeedTestRunning) {
+        if (_pingTimer == null || !_pingTimer!.isActive) {
+          _startPingTimer();
+        }
+        _refreshPing();
       }
-      _refreshPing();
     } else {
       _stopPingTimer();
       _cancelAndCloseConnections();
@@ -201,6 +204,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _cancelAndCloseConnections() {
     _isPingRunning = false;
+    _isSpeedTestRunning = false;
     PingService.stopAndClose();
     SpeedTestService.cancelTest();
   }
@@ -224,6 +228,8 @@ class _HomeScreenState extends State<HomeScreen>
             _downJitterMs = null;
             _upPingMs = null;
             _upJitterMs = null;
+            _speedTestProgress = null;
+            _lastSpeedTestResult = null;
           });
         }
       }
@@ -281,7 +287,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _refreshPing() async {
-    if (_isPingRunning || !_shouldMeasure) return;
+    if (_isPingRunning || _isSpeedTestRunning || !_shouldMeasure) return;
     _isPingRunning = true;
     try {
       final res = await PingService.measureLatencyAndJitter(probeCount: 3);
@@ -337,19 +343,38 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _runSpeedTest() async {
-    if (!_shouldMeasure) return;
-    await SpeedTestService.runTest(
-      onProgress: (progress) {
-        if (mounted) {
-          setState(() {
-            _speedTestProgress = progress;
-            if (!progress.isRunning && SpeedTestService.lastResult != null) {
-              _lastSpeedTestResult = SpeedTestService.lastResult;
-            }
-          });
-        }
-      },
-    );
+    if (!_shouldMeasure || _isSpeedTestRunning) return;
+    _isSpeedTestRunning = true;
+    _stopPingTimer();
+    _isPingRunning = false;
+    try {
+      await SpeedTestService.runTest(
+        onProgress: (progress) {
+          if (mounted) {
+            setState(() {
+              _speedTestProgress = progress;
+              if (!progress.isRunning && SpeedTestService.lastResult != null) {
+                final res = SpeedTestService.lastResult!;
+                _lastSpeedTestResult = res;
+                if (res.downLatencyMs > 0) {
+                  _downPingMs = res.downLatencyMs;
+                  _downJitterMs = res.downJitterMs;
+                }
+                if (res.upLatencyMs > 0) {
+                  _upPingMs = res.upLatencyMs;
+                  _upJitterMs = res.upJitterMs;
+                }
+              }
+            });
+          }
+        },
+      );
+    } finally {
+      _isSpeedTestRunning = false;
+      if (mounted && _shouldMeasure) {
+        _startPingTimer();
+      }
+    }
   }
 
   Future<void> _toggleVpn() async {
