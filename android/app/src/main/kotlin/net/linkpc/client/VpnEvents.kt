@@ -3,6 +3,7 @@ package net.linkpc.client
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.EventChannel
+import org.json.JSONObject
 import java.io.File
 import java.io.FileWriter
 import java.text.SimpleDateFormat
@@ -16,7 +17,7 @@ object VpnEvents {
     private var eventSink: EventChannel.EventSink? = null
 
     private val logLock = Any()
-    private val logHistory = ArrayDeque<String>(1500)
+    private val logHistory = ArrayDeque<Map<String, Any>>(1500)
     private const val MAX_LOGS = 1500
     private var logFile: File? = null
 
@@ -30,9 +31,12 @@ object VpnEvents {
     private var lastTrafficDispatchTime = 0L
 
     private val pendingLogsLock = Any()
-    private val pendingLogs = ArrayList<String>()
+    private val pendingLogs = ArrayList<Map<String, Any>>()
     @Volatile
     private var isFlushScheduled = false
+
+    private val ansiRegex = Regex("\u001B\\[[0-9;?]*[A-Za-z]")
+    private val legacyLineRegex = Regex("^\\[([^\\]]+)\\](?:\\[([^\\]]+)\\])?\\s*(.*)$")
 
     private val flushLogsRunnable = Runnable {
         isFlushScheduled = false
@@ -52,9 +56,9 @@ object VpnEvents {
 
         try {
             if (batch.size == 1) {
-                eventSink?.success(mapOf("type" to "log", "message" to batch[0]))
+                eventSink?.success(mapOf("type" to "log", "entry" to batch[0]))
             } else {
-                eventSink?.success(mapOf("type" to "logs", "messages" to batch))
+                eventSink?.success(mapOf("type" to "logs", "entries" to batch))
             }
         } catch (_: Exception) {}
     }
@@ -79,7 +83,6 @@ object VpnEvents {
         logFile = file
         try {
             file.parentFile?.mkdirs()
-            // Asynchronously load recent history from disk if memory buffer is empty
             if (file.exists() && file.length() > 0) {
                 fileExecutor.execute {
                     loadLogsFromFile(file)
@@ -97,7 +100,7 @@ object VpnEvents {
                 for (i in start until lines.size) {
                     val l = lines[i].trim()
                     if (l.isNotEmpty()) {
-                        logHistory.addLast(l)
+                        logHistory.addLast(parseStoredLine(l))
                     }
                 }
             } catch (_: Exception) {}
@@ -115,32 +118,99 @@ object VpnEvents {
         }
     }
 
-    private val timeFormat = object : ThreadLocal<SimpleDateFormat>() {
+    private val isoUtcFormat = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat {
-            return SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+            return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
         }
     }
     private var writeCounter = 0
 
-    fun log(tag: String, message: String) {
-        val timeStr = timeFormat.get()?.format(Date()) ?: ""
-        val formatted = "[$timeStr][$tag] $message"
-        android.util.Log.i("linkpc", formatted)
+    fun log(
+        tag: String,
+        message: String,
+        level: String = "info",
+        fields: Map<String, Any?>? = null
+    ) {
+        val cleanMsg = message.replace(ansiRegex, "").trim()
+        if (cleanMsg.isEmpty()) return
 
+        val normalizedTag = if (tag.equals("Error", ignoreCase = true)) "Service" else tag.trim().ifEmpty { "App" }
+        val normalizedLevel = normalizeLevel(level, tag, cleanMsg)
+        val category = inferCategory(normalizedTag, cleanMsg)
+        val ts = isoUtcFormat.get()?.format(Date()) ?: ""
+
+        val cleanFields = mutableMapOf<String, Any>()
+        fields?.forEach { (k, v) ->
+            if (v != null) cleanFields[k] = v
+        }
+
+        val entry = linkedMapOf<String, Any>(
+            "ts" to ts,
+            "level" to normalizedLevel,
+            "category" to category,
+            "tag" to normalizedTag,
+            "msg" to cleanMsg
+        )
+        if (cleanFields.isNotEmpty()) {
+            entry["fields"] = cleanFields
+        }
+
+        logToAndroidLogcat(normalizedLevel, normalizedTag, cleanMsg, cleanFields)
+        appendEntry(entry, emitToFlutter = true)
+    }
+
+    fun appendExternalLog(rawEntry: Map<*, *>) {
+        val ts = (rawEntry["ts"] as? String)?.takeIf { it.isNotBlank() }
+            ?: (isoUtcFormat.get()?.format(Date()) ?: "")
+        val tag = (rawEntry["tag"] as? String)?.trim()?.ifEmpty { "App" } ?: "App"
+        val msg = (rawEntry["msg"] as? String)?.replace(ansiRegex, "")?.trim() ?: ""
+        if (msg.isEmpty()) return
+
+        val level = normalizeLevel(rawEntry["level"] as? String ?: "info", tag, msg)
+        val category = (rawEntry["category"] as? String)?.trim()?.ifEmpty { null }
+            ?: inferCategory(tag, msg)
+
+        val cleanFields = mutableMapOf<String, Any>()
+        val rawFields = rawEntry["fields"]
+        if (rawFields is Map<*, *>) {
+            rawFields.forEach { (k, v) ->
+                if (k != null && v != null) {
+                    cleanFields[k.toString()] = v
+                }
+            }
+        }
+
+        val entry = linkedMapOf<String, Any>(
+            "ts" to ts,
+            "level" to level,
+            "category" to category,
+            "tag" to tag,
+            "msg" to msg
+        )
+        if (cleanFields.isNotEmpty()) {
+            entry["fields"] = cleanFields
+        }
+
+        appendEntry(entry, emitToFlutter = false)
+    }
+
+    private fun appendEntry(entry: Map<String, Any>, emitToFlutter: Boolean) {
         synchronized(logLock) {
-            logHistory.addLast(formatted)
+            logHistory.addLast(entry)
             if (logHistory.size > MAX_LOGS) {
                 logHistory.removeFirst()
             }
         }
 
-        // Write to log file asynchronously with size guard (max 2MB)
         val targetFile = logFile
         if (targetFile != null) {
+            val jsonLine = toJsonString(entry)
             fileExecutor.execute {
                 try {
                     FileWriter(targetFile, true).use { writer ->
-                        writer.append(formatted).append("\n")
+                        writer.append(jsonLine).append("\n")
                     }
                     writeCounter++
                     if (writeCounter % 200 == 0 && targetFile.length() > 2 * 1024 * 1024) {
@@ -150,16 +220,126 @@ object VpnEvents {
             }
         }
 
-        // Batch live logs to Flutter when app is in foreground
-        if (isAppInForeground && eventSink != null) {
+        if (emitToFlutter && isAppInForeground && eventSink != null) {
             synchronized(pendingLogsLock) {
-                pendingLogs.add(formatted)
+                pendingLogs.add(entry)
                 if (!isFlushScheduled) {
                     isFlushScheduled = true
                     mainHandler.postDelayed(flushLogsRunnable, 150)
                 }
             }
         }
+    }
+
+    private fun logToAndroidLogcat(
+        level: String,
+        tag: String,
+        msg: String,
+        fields: Map<String, Any>
+    ) {
+        val suffix = if (fields.isEmpty()) "" else " | " + fields.entries.joinToString(", ") { "${it.key}=${it.value}" }
+        val line = "[$tag] $msg$suffix"
+        when (level) {
+            "error" -> android.util.Log.e("linkpc", line)
+            "warn" -> android.util.Log.w("linkpc", line)
+            "debug" -> android.util.Log.d("linkpc", line)
+            else -> android.util.Log.i("linkpc", line)
+        }
+    }
+
+    private fun normalizeLevel(rawLevel: String, tag: String, msg: String): String {
+        val l = rawLevel.trim().lowercase(Locale.US)
+        if (l == "error" || l == "err" || l == "fatal" || l == "panic") return "error"
+        if (l == "warn" || l == "warning") return "warn"
+        if (l == "debug" || l == "trace") return "debug"
+
+        if (tag.equals("Error", ignoreCase = true)) return "error"
+        val lower = msg.lowercase(Locale.US)
+        val hasError = (lower.contains("error") && !lower.contains("noerror")) ||
+            lower.contains("ошибка") ||
+            lower.contains("fatal") ||
+            lower.contains("panic") ||
+            lower.contains("критическая")
+        if (hasError) return "error"
+        if (lower.contains("warn") || lower.contains("предупреждение") || lower.contains("переподключение")) {
+            return "warn"
+        }
+        return "info"
+    }
+
+    private fun inferCategory(tag: String, msg: String): String {
+        val t = tag.trim().lowercase(Locale.US)
+        return when (t) {
+            "box", "core", "dns", "router" -> "core"
+            "network", "tun", "socket" -> "network"
+            "speedtest", "ping", "api", "telemetry" -> "telemetry"
+            "system", "app" -> "system"
+            "service", "client", "status", "tunnel" -> "service"
+            else -> {
+                val m = msg.lowercase(Locale.US)
+                when {
+                    m.contains("tun") || m.contains("маршрут") || m.contains("интерфейс") -> "network"
+                    m.contains("sing-box") || m.contains("libbox") -> "core"
+                    else -> "service"
+                }
+            }
+        }
+    }
+
+    private fun toJsonString(entry: Map<String, Any>): String {
+        val json = JSONObject()
+        entry.forEach { (k, v) ->
+            if (v is Map<*, *>) {
+                val nested = JSONObject()
+                v.forEach { (fk, fv) ->
+                    if (fk != null && fv != null) nested.put(fk.toString(), fv)
+                }
+                json.put(k, nested)
+            } else {
+                json.put(k, v)
+            }
+        }
+        return json.toString()
+    }
+
+    private fun parseStoredLine(line: String): Map<String, Any> {
+        if (line.startsWith("{") && line.endsWith("}")) {
+            try {
+                val obj = JSONObject(line)
+                val map = linkedMapOf<String, Any>()
+                obj.keys().forEach { key ->
+                    val value = obj.opt(key)
+                    if (value != null && value != JSONObject.NULL) {
+                        if (value is JSONObject) {
+                            val nested = linkedMapOf<String, Any>()
+                            value.keys().forEach { nk ->
+                                val nv = value.opt(nk)
+                                if (nv != null && nv != JSONObject.NULL) {
+                                    nested[nk] = nv
+                                }
+                            }
+                            map[key] = nested
+                        } else {
+                            map[key] = value
+                        }
+                    }
+                }
+                if (map.containsKey("msg")) return map
+            } catch (_: Exception) {}
+        }
+
+        val match = legacyLineRegex.matchEntire(line)
+        val ts = match?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: (isoUtcFormat.get()?.format(Date()) ?: "")
+        val tag = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "App"
+        val msg = match?.groupValues?.getOrNull(3)?.takeIf { it.isNotBlank() } ?: line
+        return linkedMapOf(
+            "ts" to ts,
+            "level" to normalizeLevel("info", tag, msg),
+            "category" to inferCategory(tag, msg),
+            "tag" to tag,
+            "msg" to msg
+        )
     }
 
     private fun pruneLogFile(file: File) {
@@ -174,7 +354,15 @@ object VpnEvents {
 
     fun sendStatus(status: String, connectedTime: Long = 0L) {
         val effectiveTime = if (connectedTime > 0) connectedTime else LinkpcVpnService.connectedTimeMillis
-        log("Status", "VPN state changed to: $status (connectedTime=$effectiveTime)")
+        log(
+            tag = "Status",
+            message = "Состояние VPN изменено: $status",
+            level = if (status == "error") "error" else "info",
+            fields = buildMap {
+                put("state", status)
+                if (effectiveTime > 0) put("connectedTime", effectiveTime)
+            }
+        )
         mainHandler.post {
             try {
                 val map = mutableMapOf<String, Any>(
@@ -215,7 +403,7 @@ object VpnEvents {
         }
     }
 
-    fun getLogs(): List<String> {
+    fun getLogs(): List<Map<String, Any>> {
         synchronized(logLock) {
             if (logHistory.isEmpty()) {
                 val file = logFile
@@ -226,7 +414,7 @@ object VpnEvents {
                         for (i in start until lines.size) {
                             val l = lines[i].trim()
                             if (l.isNotEmpty()) {
-                                logHistory.addLast(l)
+                                logHistory.addLast(parseStoredLine(l))
                             }
                         }
                     } catch (_: Exception) {}
@@ -248,6 +436,6 @@ object VpnEvents {
                 } catch (_: Exception) {}
             }
         }
-        log("System", "Журнал диагностики очищен")
+        log("System", "Журнал диагностики очищен", level = "info")
     }
 }

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../app.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/models/log_entry.dart';
 import '../../core/models/traffic_stats.dart';
 import '../../core/models/user_profile.dart';
 import '../../core/models/vpn_state.dart';
@@ -47,9 +48,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
-  StreamSubscription<String>? _logsSub;
+  StreamSubscription<LogEntry>? _logsSub;
   Timer? _logThrottleTimer;
-  List<String> _recentLogs = [];
+  List<LogEntry> _recentLogs = [];
   Timer? _pingTimer;
   bool _isPingRunning = false;
   bool _isSpeedTestRunning = false;
@@ -724,10 +725,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildDiagnosticsCard() {
-    final hasErrors = _recentLogs.any((l) {
-      final low = l.toLowerCase();
-      return low.contains('error') || low.contains('ошибка') || low.contains('fail');
-    });
+    final hasErrors = _recentLogs.any((entry) => entry.level == LogLevel.error);
 
     return CyberCard(
       child: Column(
@@ -789,22 +787,51 @@ class _HomeScreenState extends State<HomeScreen>
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: _recentLogs.map((log) {
-                      final isErr = log.toLowerCase().contains('error') || log.toLowerCase().contains('ошибка') || log.toLowerCase().contains('fail');
-                      final isNet = log.contains('[Network]') || log.contains('[TUN]');
+                    children: _recentLogs.map((entry) {
+                      final color = entry.level == LogLevel.error
+                          ? AppColors.error
+                          : (entry.level == LogLevel.warn
+                              ? AppColors.warning
+                              : (entry.category == LogCategory.network
+                                  ? AppColors.neonEmerald
+                                  : AppColors.textSecondary));
                       return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 1.5),
-                        child: Text(
-                          log,
-                          style: TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 9.5,
-                            color: isErr
-                                ? AppColors.error
-                                : (isNet ? AppColors.warning : AppColors.textSecondary),
-                          ),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              entry.shortTime,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 9.5,
+                                color: AppColors.textMuted,
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              '[${entry.level.shortLabel}]',
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.bold,
+                                color: color,
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                '[${entry.tag}] ${entry.message}',
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 9.5,
+                                  color: color,
+                                ),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
                         ),
                       );
                     }).toList(),
@@ -820,7 +847,8 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               InkWell(
                 onTap: () {
-                  Clipboard.setData(ClipboardData(text: VpnService.logHistory.join('\n')));
+                  final text = VpnService.logHistory.map((e) => e.toFormattedLine()).join('\n');
+                  Clipboard.setData(ClipboardData(text: text));
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
                       content: Text('Все логи скопированы в буфер обмена'),

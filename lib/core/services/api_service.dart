@@ -3,8 +3,10 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import '../constants/app_constants.dart';
+import '../models/log_entry.dart';
 import '../models/user_profile.dart';
 import 'storage_service.dart';
+import 'vpn_service.dart';
 
 class ApiService {
   static http.Client get _httpClient {
@@ -61,11 +63,24 @@ class ApiService {
     }
 
     if (response.statusCode != 200) {
+      VpnService.logStructured(
+        'Ошибка загрузки профиля',
+        level: LogLevel.error,
+        tag: 'API',
+        category: LogCategory.telemetry,
+        fields: {'statusCode': response.statusCode},
+      );
       throw Exception('Ошибка загрузки профиля: HTTP ${response.statusCode}');
     }
 
     final rawJson = response.body;
     if (!rawJson.contains('{') || !rawJson.contains('outbounds')) {
+      VpnService.logStructured(
+        'Неверный формат ответа конфигурации от сервера',
+        level: LogLevel.error,
+        tag: 'API',
+        category: LogCategory.telemetry,
+      );
       throw Exception('Неверный формат ответа конфигурации');
     }
 
@@ -115,6 +130,17 @@ class ApiService {
         clientName = first['tag'] ?? 'linkpc Moscow Gateway';
       }
     } catch (_) {}
+
+    VpnService.logStructured(
+      'Профиль конфигурации обновлен',
+      tag: 'API',
+      category: LogCategory.telemetry,
+      fields: {
+        'gateway': clientName,
+        'usedGb': usedGb.toStringAsFixed(2),
+        'totalGb': totalGb.toStringAsFixed(1),
+      },
+    );
 
     return UserProfile(
       token: cleanToken,

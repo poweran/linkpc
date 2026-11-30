@@ -5,8 +5,10 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import '../constants/app_constants.dart';
+import '../models/log_entry.dart';
 import '../models/traffic_stats.dart';
 import '../models/vpn_state.dart';
+import 'log_service.dart';
 import 'storage_service.dart';
 
 class VpnService {
@@ -15,7 +17,6 @@ class VpnService {
 
   static final StreamController<VpnStatus> _statusController = StreamController<VpnStatus>.broadcast();
   static final StreamController<TrafficStats> _trafficController = StreamController<TrafficStats>.broadcast();
-  static final StreamController<String> _logsController = StreamController<String>.broadcast();
 
   static VpnStatus _currentStatus = VpnStatus.disconnected;
   static TrafficStats _currentTraffic = TrafficStats.empty();
@@ -27,16 +28,23 @@ class VpnService {
   static TrafficStats get traffic => _currentTraffic;
   static Stream<VpnStatus> get statusStream => _statusController.stream;
   static Stream<TrafficStats> get trafficStream => _trafficController.stream;
-  static Stream<String> get logsStream => _logsController.stream;
+  static Stream<LogEntry> get logsStream => LogService.stream;
 
   static void init() {
+    LogService.init();
     if (Platform.isAndroid || Platform.isIOS) {
       _eventChannel.receiveBroadcastStream().listen(
         (dynamic event) {
           _handleNativeEvent(event);
         },
         onError: (dynamic error) {
-          _log('[Tunnel Error]: $error');
+          logStructured(
+            'Ошибка канала событий туннеля',
+            level: LogLevel.error,
+            tag: 'Tunnel',
+            category: LogCategory.service,
+            fields: {'error': error.toString()},
+          );
         },
       );
     }
@@ -125,11 +133,13 @@ class VpnService {
         );
         _trafficController.add(_currentTraffic);
       } else if (type == 'log') {
-        final msg = event['message'] as String? ?? '';
-        _log(msg);
+        final rawEntry = event['entry'] ?? event['message'];
+        if (rawEntry != null) {
+          LogService.ingestNativeItem(rawEntry);
+        }
       } else if (type == 'logs') {
-        final msgs = event['messages'] as List<dynamic>? ?? [];
-        _addLogs(msgs.map((e) => e.toString()).toList());
+        final rawEntries = (event['entries'] ?? event['messages']) as List<dynamic>? ?? [];
+        LogService.ingestNativeBatch(rawEntries);
       }
     }
   }
@@ -187,39 +197,28 @@ class VpnService {
     _statusController.add(s);
   }
 
-  static final List<String> _logHistory = [];
-  static List<String> get logHistory => List.unmodifiable(_logHistory);
+  static List<LogEntry> get logHistory => LogService.entries;
 
-  static List<String> get recentLogs {
-    if (_logHistory.isEmpty) return const [];
-    return _logHistory.length > 5 ? _logHistory.sublist(_logHistory.length - 5) : List.unmodifiable(_logHistory);
-  }
+  static List<LogEntry> get recentLogs => LogService.recentEntries;
 
-  static Future<List<String>> getNativeLogs() async {
+  static Future<List<LogEntry>> getNativeLogs() async {
     if (Platform.isAndroid) {
       try {
         final list = await _channel.invokeMethod<List<dynamic>>('getLogs');
         if (list != null) {
-          final res = list.map((e) => e.toString()).toList();
-          _logHistory.clear();
-          _logHistory.addAll(res);
-          return res;
+          return LogService.replaceWithNativeLogs(list);
         }
-      } catch (e) {
+      } catch (_) {
         // ignore
       }
+    } else {
+      await LogService.init();
     }
-    return List.unmodifiable(_logHistory);
+    return LogService.entries;
   }
 
   static Future<void> clearLogs() async {
-    _logHistory.clear();
-    if (Platform.isAndroid) {
-      try {
-        await _channel.invokeMethod('clearLogs');
-      } catch (_) {}
-    }
-    _logsController.add('--- Консоль очищена ---');
+    await LogService.clear(androidChannel: _channel);
   }
 
   static Future<String?> getNativeLogFilePath() async {
@@ -227,31 +226,49 @@ class VpnService {
       try {
         return await _channel.invokeMethod<String>('getLogFilePath');
       } catch (_) {}
+    } else {
+      await LogService.init();
+      return LogService.localLogFilePath;
     }
     return null;
   }
 
-  static void log(String message) => _log(message);
-
-  static void _log(String message) {
-    final entry = message.startsWith('[')
-        ? message
-        : '[${DateTime.now().toIso8601String().substring(11, 19)}] $message';
-    _logHistory.add(entry);
-    if (_logHistory.length > 1500) {
-      _logHistory.removeRange(0, _logHistory.length - 1500);
-    }
-    _logsController.add(entry);
+  static void logStructured(
+    String message, {
+    LogLevel level = LogLevel.info,
+    String tag = 'Service',
+    LogCategory? category,
+    Map<String, dynamic>? fields,
+  }) {
+    LogService.log(
+      message,
+      level: level,
+      tag: tag,
+      category: category,
+      fields: fields,
+      androidChannel: _channel,
+    );
   }
 
-  static void _addLogs(List<String> messages) {
-    if (messages.isEmpty) return;
-    final formatted = messages.map((m) => m.startsWith('[') ? m : '[${DateTime.now().toIso8601String().substring(11, 19)}] $m');
-    _logHistory.addAll(formatted);
-    if (_logHistory.length > 1500) {
-      _logHistory.removeRange(0, _logHistory.length - 1500);
+  static void log(
+    String message, {
+    LogLevel? level,
+    String? tag,
+    LogCategory? category,
+    Map<String, dynamic>? fields,
+  }) {
+    if (level == null && tag == null && category == null && fields == null) {
+      LogService.logRaw(message, androidChannel: _channel);
+    } else {
+      LogService.log(
+        message,
+        level: level ?? LogLevel.info,
+        tag: tag ?? 'Service',
+        category: category,
+        fields: fields,
+        androidChannel: _channel,
+      );
     }
-    _logsController.add(messages.last);
   }
 
   static const List<String> _smartDirectDomainSuffixes = [
@@ -621,7 +638,11 @@ class VpnService {
     }
 
     // 4. Auto-download from linkpc gateway server
-    _log('Загрузка ядра sing-box с сервера linkpc...');
+    logStructured(
+      'Загрузка ядра sing-box с сервера linkpc...',
+      tag: 'Core',
+      category: LogCategory.core,
+    );
     final downloadUrl = Platform.isWindows
         ? 'https://vless.linkpc.net/downloads/sing-box.exe'
         : (Platform.isMacOS
@@ -641,13 +662,30 @@ class VpnService {
             } catch (_) {}
           }
         }
-        _log('Ядро sing-box успешно загружено и подготовлено.');
+        logStructured(
+          'Ядро sing-box успешно загружено и подготовлено',
+          tag: 'Core',
+          category: LogCategory.core,
+          fields: {'path': localBinary.path, 'bytes': res.bodyBytes.length},
+        );
         return localBinary.path;
       } else {
-        _log('Сервер вернул статус ${res.statusCode} при загрузке ядра');
+        logStructured(
+          'Сервер вернул неожиданный статус при загрузке ядра',
+          level: LogLevel.error,
+          tag: 'Core',
+          category: LogCategory.core,
+          fields: {'statusCode': res.statusCode},
+        );
       }
     } catch (e) {
-      _log('Не удалось автоматически загрузить ядро: $e');
+      logStructured(
+        'Не удалось автоматически загрузить ядро',
+        level: LogLevel.error,
+        tag: 'Core',
+        category: LogCategory.core,
+        fields: {'error': e.toString()},
+      );
     }
 
     return null;
@@ -658,10 +696,15 @@ class VpnService {
     if (_currentStatus.isBusy || _currentStatus.isConnected) return;
 
     _setStatus(VpnStatus.connecting);
-    _log('Инициализация защищенного шлюза linkpc...');
-
     final desktopMode = StorageService.getDesktopMode();
     final isTun = desktopMode == AppConstants.desktopModeTun;
+    logStructured(
+      'Инициализация защищенного шлюза linkpc...',
+      tag: 'Service',
+      category: LogCategory.service,
+      fields: {'routingMode': routingMode, 'tun': isTun},
+    );
+
     final processedConfig = prepareConfig(rawConfig, routingMode: routingMode, enableTun: isTun);
 
     // Desktop handling: Windows, macOS, Linux
@@ -682,14 +725,29 @@ class VpnService {
       });
 
       if (res == true) {
-        _log('Туннель linkpc успешно запущен.');
+        logStructured(
+          'Туннель linkpc успешно запущен',
+          tag: 'Service',
+          category: LogCategory.service,
+        );
         _setStatus(VpnStatus.connected);
       } else {
-        _log('Ошибка: не удалось инициализировать туннель.');
+        logStructured(
+          'Не удалось инициализировать туннель',
+          level: LogLevel.error,
+          tag: 'Service',
+          category: LogCategory.service,
+        );
         _setStatus(VpnStatus.error);
       }
     } catch (e) {
-      _log('Ошибка запуска туннеля: $e');
+      logStructured(
+        'Ошибка запуска туннеля',
+        level: LogLevel.error,
+        tag: 'Service',
+        category: LogCategory.service,
+        fields: {'error': e.toString()},
+      );
       _setStatus(VpnStatus.error);
     }
   }
@@ -703,7 +761,12 @@ class VpnService {
   }) async {
     final binaryPath = await _findOrDownloadSingBox();
     if (binaryPath == null) {
-      _log('Ошибка: sing-box не найден. Поместите sing-box рядом с linkpc.');
+      logStructured(
+        'sing-box не найден. Поместите sing-box рядом с linkpc.',
+        level: LogLevel.error,
+        tag: 'Core',
+        category: LogCategory.core,
+      );
       _setStatus(VpnStatus.error);
       return;
     }
@@ -722,7 +785,13 @@ class VpnService {
         } catch (_) {}
       }
     } catch (e) {
-      _log('Ошибка записи файла конфигурации: $e');
+      logStructured(
+        'Ошибка записи файла конфигурации',
+        level: LogLevel.error,
+        tag: 'Service',
+        category: LogCategory.service,
+        fields: {'error': e.toString()},
+      );
       _setStatus(VpnStatus.error);
       return;
     }
@@ -773,12 +842,21 @@ class VpnService {
 
     // 3. If not authorized, ask the user once via native macOS administrator prompt
     if (!isAuthorized) {
-      _log('Запрос прав администратора macOS для включения VPN на всей системе (TUN режим, как в Hiddify)...');
+      logStructured(
+        'Запрос прав администратора macOS для включения TUN режима',
+        tag: 'TUN',
+        category: LogCategory.network,
+      );
       final ok = await _setupMacOsTunHelper(binaryPath);
       if (ok) {
         isAuthorized = true;
       } else {
-        _log('⚠️ Права администратора не предоставлены. Запуск в режиме системного прокси (только браузер)...');
+        logStructured(
+          'Права администратора не предоставлены, переход в режим системного прокси',
+          level: LogLevel.warn,
+          tag: 'TUN',
+          category: LogCategory.network,
+        );
         // Fallback to proxy mode
         final proxyConfig = prepareConfig(rawConfig, routingMode: routingMode, enableTun: false);
         final tempDir = await getTemporaryDirectory();
@@ -789,7 +867,11 @@ class VpnService {
       }
     }
 
-    _log('Запуск ядра sing-box в режиме TUN (системный шлюз)...');
+    logStructured(
+      'Запуск ядра sing-box в режиме TUN (системный шлюз)',
+      tag: 'Core',
+      category: LogCategory.core,
+    );
 
     try {
       _desktopProcess = await Process.start(
@@ -803,14 +885,14 @@ class VpnService {
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        _log('[core] $line');
+        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
       });
 
       _desktopProcess!.stderr
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        _log('[core] $line');
+        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
       });
 
       bool processExited = false;
@@ -818,7 +900,13 @@ class VpnService {
       _desktopProcess!.exitCode.then((code) {
         processExited = true;
         earlyExitCode = code;
-        _log('Ядро sing-box завершило работу (код $code)');
+        logStructured(
+          'Ядро sing-box завершило работу',
+          level: code == 0 ? LogLevel.info : LogLevel.warn,
+          tag: 'Core',
+          category: LogCategory.core,
+          fields: {'exitCode': code},
+        );
         if (_currentStatus == VpnStatus.connected) {
           stopTunnel();
         }
@@ -828,7 +916,13 @@ class VpnService {
       await Future.delayed(const Duration(milliseconds: 800));
 
       if (processExited) {
-        _log('Ошибка: ядро sing-box завершилось с кодом $earlyExitCode. Подключение прервано.');
+        logStructured(
+          'Ядро sing-box аварийно завершилось, подключение прервано',
+          level: LogLevel.error,
+          tag: 'Core',
+          category: LogCategory.core,
+          fields: {'exitCode': earlyExitCode},
+        );
         _setStatus(VpnStatus.error);
         return;
       }
@@ -836,10 +930,20 @@ class VpnService {
       // Ensure standard macOS web proxy is turned off so it doesn't conflict with TUN routing
       await _setMacOsProxy(enabled: false);
 
-      _log('Шлюз linkpc активен (TUN режим). Весь системный трафик (все программы, терминал, DNS) защищен.');
+      logStructured(
+        'Шлюз linkpc активен (TUN режим). Весь системный трафик защищен.',
+        tag: 'TUN',
+        category: LogCategory.network,
+      );
       _setStatus(VpnStatus.connected);
     } catch (e) {
-      _log('Ошибка запуска процесса TUN: $e');
+      logStructured(
+        'Ошибка запуска процесса TUN',
+        level: LogLevel.error,
+        tag: 'TUN',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
       _setStatus(VpnStatus.error);
     }
   }
@@ -861,14 +965,30 @@ class VpnService {
       ]);
 
       if (res.exitCode == 0) {
-        _log('Системный TUN модуль linkpc успешно авторизован.');
+        logStructured(
+          'Системный TUN модуль linkpc успешно авторизован',
+          tag: 'TUN',
+          category: LogCategory.network,
+        );
         return true;
       } else {
-        _log('Авторизация TUN отклонена: ${res.stderr}');
+        logStructured(
+          'Авторизация TUN отклонена',
+          level: LogLevel.warn,
+          tag: 'TUN',
+          category: LogCategory.network,
+          fields: {'stderr': res.stderr.toString().trim()},
+        );
         return false;
       }
     } catch (e) {
-      _log('Ошибка авторизации TUN: $e');
+      logStructured(
+        'Ошибка авторизации TUN',
+        level: LogLevel.error,
+        tag: 'TUN',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
       return false;
     }
   }
@@ -879,7 +999,12 @@ class VpnService {
     String configFilePath, {
     bool isMacProxy = false,
   }) async {
-    _log('Запуск sing-box ($binaryPath)...');
+    logStructured(
+      'Запуск ядра sing-box',
+      tag: 'Core',
+      category: LogCategory.core,
+      fields: {'binary': binaryPath},
+    );
 
     try {
       final workDir = File(binaryPath).parent.path;
@@ -894,14 +1019,14 @@ class VpnService {
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        _log('[core] $line');
+        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
       });
 
       _desktopProcess!.stderr
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        _log('[core] $line');
+        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
       });
 
       bool processExited = false;
@@ -909,7 +1034,13 @@ class VpnService {
       _desktopProcess!.exitCode.then((code) {
         processExited = true;
         earlyExitCode = code;
-        _log('Ядро sing-box завершило работу (код $code)');
+        logStructured(
+          'Ядро sing-box завершило работу',
+          level: code == 0 ? LogLevel.info : LogLevel.warn,
+          tag: 'Core',
+          category: LogCategory.core,
+          fields: {'exitCode': code},
+        );
         if (_currentStatus == VpnStatus.connected) {
           stopTunnel();
         }
@@ -919,23 +1050,49 @@ class VpnService {
       await Future.delayed(const Duration(milliseconds: 700));
 
       if (processExited) {
-        _log('Ошибка: ядро sing-box завершилось с кодом $earlyExitCode. Подключение прервано.');
+        logStructured(
+          'Ядро sing-box аварийно завершилось, подключение прервано',
+          level: LogLevel.error,
+          tag: 'Core',
+          category: LogCategory.core,
+          fields: {'exitCode': earlyExitCode},
+        );
         _setStatus(VpnStatus.error);
         return;
       }
 
       if (Platform.isWindows) {
-        _log('Применение системного прокси Windows (127.0.0.1:2080)...');
+        logStructured(
+          'Применение системного прокси Windows',
+          tag: 'Network',
+          category: LogCategory.network,
+          fields: {'proxy': '127.0.0.1:2080'},
+        );
         await _setWindowsProxy(enabled: true, proxy: '127.0.0.1:2080');
       } else if (isMacProxy) {
-        _log('Применение системного прокси macOS (127.0.0.1:2080)...');
+        logStructured(
+          'Применение системного прокси macOS',
+          tag: 'Network',
+          category: LogCategory.network,
+          fields: {'proxy': '127.0.0.1:2080'},
+        );
         await _setMacOsProxy(enabled: true, host: '127.0.0.1', port: 2080);
       }
 
-      _log('Шлюз linkpc активен. Трафик защищен и перенаправлен.');
+      logStructured(
+        'Шлюз linkpc активен. Трафик защищен и перенаправлен.',
+        tag: 'Service',
+        category: LogCategory.service,
+      );
       _setStatus(VpnStatus.connected);
     } catch (e) {
-      _log('Ошибка запуска процесса: $e');
+      logStructured(
+        'Ошибка запуска процесса sing-box',
+        level: LogLevel.error,
+        tag: 'Core',
+        category: LogCategory.core,
+        fields: {'error': e.toString()},
+      );
       _setStatus(VpnStatus.error);
     }
   }
@@ -945,7 +1102,11 @@ class VpnService {
     if (_currentStatus == VpnStatus.disconnected) return;
 
     _setStatus(VpnStatus.disconnecting);
-    _log('Остановка сетевого шлюза linkpc...');
+    logStructured(
+      'Остановка сетевого шлюза linkpc...',
+      tag: 'Service',
+      category: LogCategory.service,
+    );
 
     if (Platform.isWindows) {
       await _setWindowsProxy(enabled: false);
@@ -968,7 +1129,11 @@ class VpnService {
     }
 
     _setStatus(VpnStatus.disconnected);
-    _log('Шлюз отключен. Трафик возвращен в стандартный сетевой интерфейс.');
+    logStructured(
+      'Шлюз отключен. Трафик возвращен в стандартный сетевой интерфейс.',
+      tag: 'Service',
+      category: LogCategory.service,
+    );
   }
 
   /// Windows System Proxy Configuration via Registry and WinINet API
@@ -1017,7 +1182,13 @@ class VpnService {
         r'try { Add-Type -TypeDefinition "using System; using System.Runtime.InteropServices; public class WinINet { [DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength); }"; [WinINet]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0); [WinINet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0); } catch {}'
       ]);
     } catch (e) {
-      _log('Ошибка изменения настроек прокси Windows: $e');
+      logStructured(
+        'Ошибка изменения настроек прокси Windows',
+        level: LogLevel.error,
+        tag: 'Network',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
     }
   }
 
@@ -1029,19 +1200,35 @@ class VpnService {
 
       for (final service in services) {
         if (enabled) {
-          _log('Настройка системного прокси macOS для $service ($host:$port)...');
+          logStructured(
+            'Настройка системного прокси macOS',
+            tag: 'Network',
+            category: LogCategory.network,
+            fields: {'service': service, 'proxy': '$host:$port'},
+          );
           await Process.run('networksetup', ['-setwebproxy', service, host, port.toString()]);
           await Process.run('networksetup', ['-setsecurewebproxy', service, host, port.toString()]);
           await Process.run('networksetup', ['-setsocksfirewallproxy', service, host, port.toString()]);
         } else {
-          _log('Отключение системного прокси macOS для $service...');
+          logStructured(
+            'Отключение системного прокси macOS',
+            tag: 'Network',
+            category: LogCategory.network,
+            fields: {'service': service},
+          );
           await Process.run('networksetup', ['-setwebproxystate', service, 'off']);
           await Process.run('networksetup', ['-setsecurewebproxystate', service, 'off']);
           await Process.run('networksetup', ['-setsocksfirewallproxystate', service, 'off']);
         }
       }
     } catch (e) {
-      _log('Ошибка изменения настроек прокси macOS: $e');
+      logStructured(
+        'Ошибка изменения настроек прокси macOS',
+        level: LogLevel.error,
+        tag: 'Network',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
     }
   }
 

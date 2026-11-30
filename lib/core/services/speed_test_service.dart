@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import '../models/log_entry.dart';
 import '../models/vpn_state.dart';
 import 'ping_service.dart';
 import 'vpn_service.dart';
@@ -247,7 +248,13 @@ class SpeedTestService {
           break;
         } catch (e) {
           if (_isCancelled || _activeSessionId != sessionId) break;
-          VpnService.log('[SpeedTest]: Ошибка скачивания $testUrl -> $e');
+          VpnService.logStructured(
+            'Ошибка скачивания при замере скорости',
+            level: LogLevel.warn,
+            tag: 'SpeedTest',
+            category: LogCategory.telemetry,
+            fields: {'url': testUrl, 'error': e.toString()},
+          );
           if (testUrl == downloadUrls.last) {
             finalDownMbps = 0.0;
           }
@@ -347,7 +354,13 @@ class SpeedTestService {
           break;
         } catch (e) {
           if (_isCancelled || _activeSessionId != sessionId) break;
-          VpnService.log('[SpeedTest]: Ошибка загрузки (upload) $uploadUrl -> $e');
+          VpnService.logStructured(
+            'Ошибка загрузки (upload) при замере скорости',
+            level: LogLevel.warn,
+            tag: 'SpeedTest',
+            category: LogCategory.telemetry,
+            fields: {'url': uploadUrl, 'error': e.toString()},
+          );
           finalUpMbps = 0.0;
         }
       }
@@ -403,7 +416,13 @@ class SpeedTestService {
         _reportCancelled(onProgress);
         return null;
       }
-      VpnService.log('[SpeedTest]: Критическая ошибка замера: $e');
+      VpnService.logStructured(
+        'Критическая ошибка замера скорости',
+        level: LogLevel.error,
+        tag: 'SpeedTest',
+        category: LogCategory.telemetry,
+        fields: {'error': e.toString()},
+      );
       return null;
     } finally {
       try {

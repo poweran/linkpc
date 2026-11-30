@@ -3,7 +3,9 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:app_links/app_links.dart';
 import 'app.dart';
+import 'core/models/log_entry.dart';
 import 'core/services/api_service.dart';
+import 'core/services/log_service.dart';
 import 'core/services/storage_service.dart';
 import 'core/services/vpn_service.dart';
 
@@ -26,6 +28,7 @@ void main() async {
 
   // Initialize persistence & VPN service
   await StorageService.init();
+  await LogService.init();
   VpnService.init();
 
   // Ensure system proxy is reverted when application exits
@@ -69,7 +72,13 @@ void _initDeepLinks() {
       _handleIncomingUri(uri);
     });
   } catch (e) {
-    debugPrint('Deep links init error: $e');
+    VpnService.logStructured(
+      'Ошибка инициализации deep links',
+      level: LogLevel.warn,
+      tag: 'App',
+      category: LogCategory.system,
+      fields: {'error': e.toString()},
+    );
   }
 }
 

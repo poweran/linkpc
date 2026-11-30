@@ -90,6 +90,13 @@ class MainActivity: FlutterActivity() {
                 "getLogFilePath" -> {
                     result.success(VpnEvents.getLogFilePath())
                 }
+                "writeLog" -> {
+                    val entry = call.arguments as? Map<*, *>
+                    if (entry != null) {
+                        VpnEvents.appendExternalLog(entry)
+                    }
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }

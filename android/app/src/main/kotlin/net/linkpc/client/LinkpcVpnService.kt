@@ -110,7 +110,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         super.onCreate()
         val logFile = File(getExternalFilesDir(null) ?: filesDir, "linkpc.log")
         VpnEvents.initLogFile(logFile)
-        VpnEvents.log("Service", "Служба LinkpcVpnService создана (лог: ${logFile.absolutePath})")
+        VpnEvents.log("Service", "Служба LinkpcVpnService создана", fields = mapOf("logFile" to logFile.absolutePath))
         createNotificationChannel()
     }
 
@@ -123,7 +123,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
             val config = intent.getStringExtra(EXTRA_CONFIG) ?: ""
             if (config.isBlank()) {
-                VpnEvents.log("Service", "Ошибка: передан пустой конфиг")
+                VpnEvents.log("Service", "Передан пустой конфиг", level = "error")
                 stopTunnel()
                 return START_NOT_STICKY
             }
@@ -161,7 +161,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
             if (!isLibboxSetup) {
                 try {
-                    VpnEvents.log("Core", "Инициализация libbox runtime (baseDir=${baseDir.path})...")
+                    VpnEvents.log("Core", "Инициализация libbox runtime...", fields = mapOf("baseDir" to baseDir.path))
                     Libbox.setup(SetupOptions().apply {
                         basePath = baseDir.path
                         this.workingPath = workingDir.path
@@ -173,7 +173,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     isLibboxSetup = true
                     VpnEvents.log("Core", "libbox runtime успешно настроен")
                 } catch (e: Exception) {
-                    VpnEvents.log("Core", "Предупреждение libbox.setup: ${e.message}")
+                    VpnEvents.log("Core", "Предупреждение libbox.setup: ${e.message}", level = "warn")
                     isLibboxSetup = true
                 }
             }
@@ -229,7 +229,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             updateForegroundNotification("Шлюз linkpc активен • Трафик зашифрован")
             VpnEvents.log("Service", "Туннель linkpc успешно запущен и готов к передаче данных")
         } catch (e: Throwable) {
-            VpnEvents.log("Error", "Критическая ошибка запуска туннеля: ${e.message}")
+            VpnEvents.log("Service", "Критическая ошибка запуска туннеля: ${e.message}", level = "error")
             stopTunnel()
         }
     }
@@ -247,7 +247,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         VpnEvents.log("Client", "Клиент мониторинга штатно отключен")
                         return
                     }
-                    VpnEvents.log("Client", "Отключен клиент мониторинга: $message (переподключение через 2с...)")
+                    VpnEvents.log("Client", "Отключен клиент мониторинга: $message", level = "warn", fields = mapOf("reconnectSec" to 2))
                     mainHandler.postDelayed({
                         if (isRunning && commandServer != null) {
                             startMonitoringClient(options)
@@ -263,19 +263,22 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     while (messageList.hasNext()) {
                         val entry = messageList.next()
                         val msg = entry?.message ?: ""
-                        val level = entry?.level ?: 0
+                        val levelCode = entry?.level ?: 2
                         // In libbox: 0 = trace, 1 = debug, 2 = info, 3 = warn, 4 = error, 5 = fatal, 6 = panic
-                        // Filter out trace (0) and debug (1) noise unless it's a real ERROR/WARN
-                        // (exclude false-positive 'NOERROR' DNS responses)
-                        if (level < 2) {
-                            val isRealErr = (msg.contains("ERROR[") || msg.contains("FATAL") || msg.contains("PANIC") ||
-                                    (msg.contains("ERROR") && !msg.contains("NOERROR")))
-                            if (!isRealErr && !msg.contains("WARN")) {
-                                continue
-                            }
+                        val isRealErr = (msg.contains("ERROR[") || msg.contains("FATAL") || msg.contains("PANIC") ||
+                                (msg.contains("ERROR") && !msg.contains("NOERROR")))
+                        val isWarn = msg.contains("WARN")
+                        if (levelCode < 2 && !isRealErr && !isWarn) {
+                            continue
                         }
                         if (msg.isNotBlank()) {
-                            VpnEvents.log("box", msg)
+                            val structuredLevel = when {
+                                levelCode >= 4 || isRealErr -> "error"
+                                levelCode == 3 || isWarn -> "warn"
+                                levelCode < 2 -> "debug"
+                                else -> "info"
+                            }
+                            VpnEvents.log("box", msg, level = structuredLevel)
                         }
                     }
                 }
@@ -293,7 +296,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             client.connect()
             commandClient = client
         } catch (e: Throwable) {
-            VpnEvents.log("Client", "Не удалось запустить CommandClient логов: ${e.message}")
+            VpnEvents.log("Client", "Не удалось запустить CommandClient логов: ${e.message}", level = "error")
             if (isRunning) {
                 mainHandler.postDelayed({
                     if (isRunning && commandServer != null) {
@@ -382,20 +385,25 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         try {
             val ok = protect(fd)
             if (!ok) {
-                VpnEvents.log("Socket", "Предупреждение: protect(fd=$fd) вернул false")
+                VpnEvents.log("Socket", "protect(fd) вернул false", level = "warn", fields = mapOf("fd" to fd))
             }
         } catch (e: Exception) {
-            VpnEvents.log("Socket", "Ошибка protect(fd=$fd): ${e.message}")
+            VpnEvents.log("Socket", "Ошибка protect(fd): ${e.message}", level = "error", fields = mapOf("fd" to fd))
         }
     }
 
     override fun openTun(options: TunOptions): Int {
         if (prepare(this) != null) {
-            VpnEvents.log("TUN", "Ошибка: отсутствует системное разрешение VPN")
+            VpnEvents.log("TUN", "Отсутствует системное разрешение VPN", level = "error")
             throw IllegalStateException("Missing VPN permission")
         }
 
-        VpnEvents.log("TUN", "Инициализация TUN адаптера (MTU=${if (options.mtu > 0) options.mtu else 1500}, autoRoute=${options.autoRoute})...")
+        val tunMtu = if (options.mtu > 0) options.mtu else 1500
+        VpnEvents.log(
+            "TUN",
+            "Инициализация TUN адаптера",
+            fields = mapOf("mtu" to tunMtu, "autoRoute" to options.autoRoute)
+        )
 
         val mtu = if (options.mtu in 1280..1500) options.mtu else 1400
         val builder = Builder()
@@ -559,7 +567,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         val pfd = builder.establish() ?: throw IllegalStateException("Cannot establish VPN interface")
         vpnInterface = pfd
-        VpnEvents.log("TUN", "TUN сетевой интерфейс успешно создан (fd=${pfd.fd})")
+        VpnEvents.log("TUN", "TUN сетевой интерфейс успешно создан", fields = mapOf("fd" to pfd.fd, "mtu" to mtu))
         return pfd.fd
     }
 
@@ -681,10 +689,14 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             lastIsExpensive = isExpensive
             lastIsConstrained = isConstrained
 
-            VpnEvents.log("Network", "Основной физический интерфейс: $ifName (индекс=$ifIdx, лимитный=$isExpensive)")
+            VpnEvents.log(
+                "Network",
+                "Основной физический интерфейс обновлен",
+                fields = mapOf("interface" to ifName, "index" to ifIdx, "metered" to isExpensive)
+            )
             listener.updateDefaultInterface(ifName, ifIdx, isExpensive, isConstrained)
         } catch (e: Exception) {
-            VpnEvents.log("Network", "Ошибка updateDefaultInterface: ${e.message}")
+            VpnEvents.log("Network", "Ошибка updateDefaultInterface: ${e.message}", level = "error")
         }
     }
 
