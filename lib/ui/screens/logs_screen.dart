@@ -124,6 +124,22 @@ class _LogsScreenState extends State<LogsScreen> {
     return counts;
   }
 
+  Map<LogCategory, int> get _categoryCounts {
+    final counts = {
+      for (final cat in LogCategory.values) cat: 0,
+    };
+    for (final entry in _logs) {
+      if (_selectedLevels.isNotEmpty && !_selectedLevels.contains(entry.level)) {
+        continue;
+      }
+      if (_searchQuery.trim().isNotEmpty && !entry.matches(query: _searchQuery)) {
+        continue;
+      }
+      counts[entry.category] = (counts[entry.category] ?? 0) + 1;
+    }
+    return counts;
+  }
+
   bool get _hasActiveFilters =>
       _selectedLevels.isNotEmpty || _selectedCategories.isNotEmpty || _searchQuery.trim().isNotEmpty;
 
@@ -205,6 +221,7 @@ class _LogsScreenState extends State<LogsScreen> {
   Widget build(BuildContext context) {
     final filtered = _filteredLogs;
     final levelCounts = _levelCounts;
+    final categoryCounts = _categoryCounts;
 
     return Scaffold(
       backgroundColor: AppColors.voidBlack,
@@ -284,7 +301,7 @@ class _LogsScreenState extends State<LogsScreen> {
       ),
       body: Column(
         children: [
-          _buildSearchAndFilters(levelCounts),
+          _buildSearchAndFilters(levelCounts, categoryCounts),
           if (_logFilePath != null && _logFilePath!.isNotEmpty)
             InkWell(
               onTap: () {
@@ -340,7 +357,10 @@ class _LogsScreenState extends State<LogsScreen> {
     );
   }
 
-  Widget _buildSearchAndFilters(Map<LogLevel, int> levelCounts) {
+  Widget _buildSearchAndFilters(
+    Map<LogLevel, int> levelCounts,
+    Map<LogCategory, int> categoryCounts,
+  ) {
     return Container(
       color: AppColors.voidDark,
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
@@ -464,7 +484,7 @@ class _LogsScreenState extends State<LogsScreen> {
                 const SizedBox(width: 6),
                 for (final cat in LogCategory.values) ...[
                   _buildFilterChip(
-                    label: cat.label,
+                    label: '${cat.label} (${categoryCounts[cat] ?? 0})',
                     isSelected: _selectedCategories.contains(cat),
                     color: _categoryColor(cat),
                     onTap: () {
@@ -576,6 +596,7 @@ class _LogsScreenState extends State<LogsScreen> {
                             ),
                           ),
                           _buildBadge(entry.level.shortLabel, levelColor),
+                          _buildBadge(entry.category.label, categoryColor),
                           _buildBadge(entry.tag.toUpperCase(), categoryColor, outlined: true),
                           if (component != null && component.isNotEmpty)
                             _buildHighlightedText(

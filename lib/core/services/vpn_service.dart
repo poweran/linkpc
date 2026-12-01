@@ -885,14 +885,14 @@ class VpnService {
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
+        LogService.logRaw(line, defaultTag: 'box');
       });
 
       _desktopProcess!.stderr
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
+        LogService.logRaw(line, defaultTag: 'box');
       });
 
       bool processExited = false;
@@ -1019,14 +1019,14 @@ class VpnService {
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
+        LogService.logRaw(line, defaultTag: 'box');
       });
 
       _desktopProcess!.stderr
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box', defaultCategory: LogCategory.core);
+        LogService.logRaw(line, defaultTag: 'box');
       });
 
       bool processExited = false;

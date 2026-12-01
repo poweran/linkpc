@@ -174,7 +174,7 @@ object VpnEvents {
         }
 
         val normalizedLevel = normalizeLevel(explicitLevel, tag, cleanMsg, hasExplicitPrefix = sbMatch != null)
-        val category = inferCategory(normalizedTag, cleanMsg)
+        val category = inferCategory(normalizedTag, cleanMsg, cleanFields["component"]?.toString())
         val ts = isoUtcFormat.get()?.format(Date()) ?: ""
 
         val entry = linkedMapOf<String, Any>(
@@ -304,16 +304,22 @@ object VpnEvents {
         return "info"
     }
 
-    private fun inferCategory(tag: String, msg: String): String {
+    private fun inferCategory(tag: String, msg: String, component: String? = null): String {
         val t = tag.trim().lowercase(Locale.US)
+        val comp = (component ?: "").trim().lowercase(Locale.US)
+        val m = msg.lowercase(Locale.US)
+
+        if (t == "box") {
+            return if (isSingBoxNetworkEntry(comp, m)) "network" else "core"
+        }
+
         return when (t) {
-            "box", "core", "dns", "router" -> "core"
-            "network", "tun", "socket" -> "network"
+            "core", "router" -> "core"
+            "network", "tun", "socket", "dns" -> "network"
             "speedtest", "ping", "api", "telemetry" -> "telemetry"
-            "system", "app" -> "system"
+            "system", "app", "storage" -> "system"
             "service", "client", "status", "tunnel" -> "service"
             else -> {
-                val m = msg.lowercase(Locale.US)
                 when {
                     m.contains("tun") || m.contains("маршрут") || m.contains("интерфейс") -> "network"
                     m.contains("sing-box") || m.contains("libbox") -> "core"
@@ -321,6 +327,26 @@ object VpnEvents {
                 }
             }
         }
+    }
+
+    private fun isSingBoxNetworkEntry(comp: String, msg: String): Boolean {
+        if (comp.startsWith("inbound/") ||
+            comp.startsWith("outbound/") ||
+            comp.startsWith("dns") ||
+            comp.startsWith("network") ||
+            comp.startsWith("tun") ||
+            comp.startsWith("socket") ||
+            comp.startsWith("connection")
+        ) {
+            return true
+        }
+        return msg.startsWith("inbound connection") ||
+            msg.startsWith("inbound packet connection") ||
+            msg.startsWith("outbound connection") ||
+            msg.startsWith("outbound packet connection") ||
+            msg.startsWith("open connection") ||
+            msg.startsWith("exchanged ") ||
+            msg.startsWith("lookup ")
     }
 
     private fun toJsonString(entry: Map<String, Any>): String {

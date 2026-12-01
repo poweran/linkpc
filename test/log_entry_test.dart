@@ -28,10 +28,10 @@ void main() {
       const sbLine =
           '\x1B[36m+0400 2026-11-30 19:01:02 INFO [12345 12ms] inbound/tun[tun-in]: inbound connection to google.com:443\x1B[0m';
 
-      final entry = LogEntry.parse(sbLine, defaultTag: 'box', defaultCategory: LogCategory.core);
+      final entry = LogEntry.parse(sbLine, defaultTag: 'box');
 
       expect(entry.level, LogLevel.info);
-      expect(entry.category, LogCategory.core);
+      expect(entry.category, LogCategory.network);
       expect(entry.tag, 'box');
       expect(entry.fields['conn'], '12345');
       expect(entry.fields['elapsed'], '12ms');
@@ -39,11 +39,24 @@ void main() {
       expect(entry.message, 'inbound connection to google.com:443');
     });
 
+    test('reclassifies sing-box network components from box tag into network category', () {
+      const dnsLine =
+          '{"ts":"2026-11-30T15:33:26.883Z","level":"info","category":"core","tag":"box","msg":"INFO[0016] [101 1ms] dns: exchanged A google.com. -> 142.250.74.46"}';
+      const outboundLine =
+          '{"ts":"2026-11-30T15:33:27.000Z","level":"info","category":"core","tag":"box","msg":"outbound connection to 142.250.74.46:443","fields":{"component":"outbound/vless[proxy]"}}';
+      const routerLine =
+          '{"ts":"2026-11-30T15:33:27.100Z","level":"info","category":"core","tag":"box","msg":"INFO[0016] [102 2ms] router: found package name: com.google.android.gms"}';
+
+      expect(LogEntry.parse(dnsLine).category, LogCategory.network);
+      expect(LogEntry.parse(outboundLine).category, LogCategory.network);
+      expect(LogEntry.parse(routerLine).category, LogCategory.core);
+    });
+
     test('does not classify DNS NOERROR as error level', () {
       final entry = LogEntry.parse('[19:01:02.100][box] dns: exchange google.com A -> NOERROR');
 
       expect(entry.level, LogLevel.info);
-      expect(entry.category, LogCategory.core);
+      expect(entry.category, LogCategory.network);
       expect(entry.tag, 'box');
     });
 

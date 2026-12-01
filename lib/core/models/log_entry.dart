@@ -102,12 +102,21 @@ enum LogCategory {
     }
   }
 
-  static LogCategory infer({required String tag, String message = ''}) {
+  static LogCategory infer({required String tag, String message = '', String? component}) {
     final t = tag.trim().toLowerCase();
-    if (t == 'box' || t == 'core' || t == 'dns' || t == 'router') {
+    final comp = (component ?? '').trim().toLowerCase();
+    final m = message.toLowerCase();
+
+    if (t == 'box') {
+      if (_isSingBoxNetworkEntry(comp, m)) {
+        return LogCategory.network;
+      }
       return LogCategory.core;
     }
-    if (t == 'network' || t == 'tun' || t == 'socket') {
+    if (t == 'core' || t == 'router') {
+      return LogCategory.core;
+    }
+    if (t == 'network' || t == 'tun' || t == 'socket' || t == 'dns') {
       return LogCategory.network;
     }
     if (t == 'speedtest' || t == 'ping' || t == 'api' || t == 'telemetry') {
@@ -120,7 +129,6 @@ enum LogCategory {
       return LogCategory.service;
     }
 
-    final m = message.toLowerCase();
     if (m.contains('tun') || m.contains('interface') || m.contains('интерфейс') || m.contains('маршрут')) {
       return LogCategory.network;
     }
@@ -128,6 +136,25 @@ enum LogCategory {
       return LogCategory.core;
     }
     return LogCategory.service;
+  }
+
+  static bool _isSingBoxNetworkEntry(String comp, String msg) {
+    if (comp.startsWith('inbound/') ||
+        comp.startsWith('outbound/') ||
+        comp.startsWith('dns') ||
+        comp.startsWith('network') ||
+        comp.startsWith('tun') ||
+        comp.startsWith('socket') ||
+        comp.startsWith('connection')) {
+      return true;
+    }
+    return msg.startsWith('inbound connection') ||
+        msg.startsWith('inbound packet connection') ||
+        msg.startsWith('outbound connection') ||
+        msg.startsWith('outbound packet connection') ||
+        msg.startsWith('open connection') ||
+        msg.startsWith('exchanged ') ||
+        msg.startsWith('lookup ');
   }
 }
 
@@ -213,7 +240,7 @@ class LogEntry {
         ? LogLevel.fromString(map['level'].toString())
         : _inferLevel(tag, rawMsg);
 
-    final category = map['category'] != null
+    var category = map['category'] != null
         ? LogCategory.fromString(map['category'].toString())
         : LogCategory.infer(tag: tag, message: rawMsg);
 
@@ -243,6 +270,14 @@ class LogEntry {
       msg = _extractSingBoxContext(sbRest, fields);
     } else if (tag.toLowerCase() == 'box' && !fields.containsKey('component')) {
       msg = _extractSingBoxContext(msg, fields);
+    }
+
+    if (tag.toLowerCase() == 'box') {
+      category = LogCategory.infer(
+        tag: tag,
+        message: msg.isEmpty ? rawMsg : msg,
+        component: fields['component']?.toString(),
+      );
     }
 
     return LogEntry(
@@ -354,7 +389,12 @@ class LogEntry {
     }
 
     final finalLevel = detectedLevel ?? _inferLevel(tag, msg);
-    final finalCategory = defaultCategory ?? LogCategory.infer(tag: tag, message: msg);
+    final finalCategory = defaultCategory ??
+        LogCategory.infer(
+          tag: tag,
+          message: msg,
+          component: fields['component']?.toString(),
+        );
 
     return LogEntry(
       id: id,
