@@ -92,6 +92,28 @@ class LogAutoScrollController {
     onStateChanged();
   }
 
+  /// Jumps directly to [offset] without firing user-scroll side effects,
+  /// optionally syncing [autoScroll] to whether the landed offset is at top.
+  void jumpToProgrammatic(double offset, {bool syncAutoScroll = false}) {
+    if (_disposed || !scrollController.hasClients) return;
+    _isProgrammaticScroll = true;
+    try {
+      scrollController.jumpTo(offset);
+      if (syncAutoScroll) {
+        final atTop = scrollController.offset <= topThreshold;
+        if (atTop != autoScroll) {
+          autoScroll = atTop;
+          if (atTop) {
+            onResumedAtTop?.call();
+          }
+          onStateChanged();
+        }
+      }
+    } finally {
+      _isProgrammaticScroll = false;
+    }
+  }
+
   void dispose() {
     _disposed = true;
     scrollController.removeListener(_handleScroll);

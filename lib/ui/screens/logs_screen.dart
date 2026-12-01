@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
@@ -37,6 +38,11 @@ class _LogsScreenState extends State<LogsScreen> {
   String? _logFilePath;
   final Set<String> _expandedKeys = {};
   final Set<String> _expandedFullGroupKeys = {};
+  String? _selectedGroupKey;
+
+  final GlobalKey _listViewportKey = GlobalKey();
+  final Map<String, _MountedItemRef> _mountedItems = {};
+  int _anchorRequestId = 0;
 
   bool _groupSimilar = StorageService.getLogsGroupSimilar();
   bool _compactMode = StorageService.getLogsCompactMode();
@@ -239,10 +245,276 @@ class _LogsScreenState extends State<LogsScreen> {
       _selectedLevels.isNotEmpty || _selectedCategories.isNotEmpty || _searchQuery.trim().isNotEmpty;
 
   void _updateFilter(VoidCallback mutate) {
+    final anchor = _captureScrollAnchor();
     setState(() {
       _newEntryIds.clear();
       mutate();
     });
+    _scheduleRestoreAnchor(anchor);
+  }
+
+  void _updateViewMode(VoidCallback mutate) {
+    final anchor = _captureScrollAnchor();
+    setState(() {
+      mutate();
+    });
+    _scheduleRestoreAnchor(anchor);
+  }
+
+  _ScrollAnchor? _captureScrollAnchor() {
+    if (_mountedItems.isEmpty) return null;
+    final listCtx = _listViewportKey.currentContext;
+    final listRo = listCtx?.findRenderObject();
+    if (listRo is! RenderBox || !listRo.hasSize || !listRo.attached) return null;
+
+    final listTop = listRo.localToGlobal(Offset.zero).dy;
+    final listHeight = listRo.size.height;
+    final listBottom = listTop + listHeight;
+
+    final visible = <_VisibleItemMetrics>[];
+    for (final item in _mountedItems.values) {
+      if (!item.context.mounted) continue;
+      final ro = item.context.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize || !ro.attached) continue;
+      final top = ro.localToGlobal(Offset.zero).dy;
+      final bottom = top + ro.size.height;
+      if (bottom > listTop + 6 && top < listBottom - 6) {
+        visible.add(_VisibleItemMetrics(
+          ref: item,
+          relDy: top - listTop,
+          height: ro.size.height,
+        ));
+      }
+    }
+    if (visible.isEmpty) return null;
+    visible.sort((a, b) => a.ref.index.compareTo(b.ref.index));
+
+    // Prefer the selected/expanded item if visible in the viewport;
+    // otherwise anchor to the first visible item at the top of the viewport.
+    _VisibleItemMetrics? chosen;
+    if (_selectedGroupKey != null) {
+      for (final v in visible) {
+        if (v.ref.group.groupKey == _selectedGroupKey) {
+          chosen = v;
+          break;
+        }
+      }
+    }
+    if (chosen == null && _expandedKeys.isNotEmpty) {
+      for (final v in visible) {
+        if (_expandedKeys.contains(v.ref.group.groupKey)) {
+          chosen = v;
+          break;
+        }
+      }
+    }
+    chosen ??= visible.first;
+
+    final primaryId = chosen.ref.group.newest.id;
+    final logIndex = _logs.indexWhere((e) => e.id == primaryId);
+    final maxAllowedDy = (listHeight - 32.0).clamp(0.0, listHeight);
+    final minAllowedDy = -(chosen.height - 16.0).clamp(0.0, chosen.height);
+    final clampedDy = chosen.relDy.clamp(minAllowedDy, maxAllowedDy);
+
+    return _ScrollAnchor(
+      primaryEntryId: primaryId,
+      entryIds: {for (final e in chosen.ref.group.entries) e.id},
+      logIndex: logIndex,
+      timestamp: chosen.ref.group.newest.timestamp,
+      relDy: clampedDy,
+    );
+  }
+
+  void _scheduleRestoreAnchor(_ScrollAnchor? anchor) {
+    if (anchor == null) return;
+    final requestId = ++_anchorRequestId;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || requestId != _anchorRequestId) return;
+      if (!_autoScrollController.scrollController.hasClients) return;
+
+      final filtered = _filteredLogs;
+      if (filtered.isEmpty) return;
+
+      final groups = _groupSimilar ? LogCompactor.groupEntries(filtered) : null;
+      final itemCount = _groupSimilar ? groups!.length : filtered.length;
+      if (itemCount == 0) return;
+
+      int? exactIndex;
+      if (_groupSimilar) {
+        for (int i = 0; i < groups!.length; i++) {
+          if (groups[i].entries.any((e) => anchor.entryIds.contains(e.id))) {
+            exactIndex = i;
+            break;
+          }
+        }
+      } else {
+        for (int i = 0; i < filtered.length; i++) {
+          if (anchor.entryIds.contains(filtered[i].id)) {
+            exactIndex = i;
+            break;
+          }
+        }
+      }
+
+      late final int targetIndex;
+      late final double desiredRelDy;
+
+      if (exactIndex != null) {
+        targetIndex = exactIndex;
+        desiredRelDy = anchor.relDy;
+      } else {
+        targetIndex = _findClosestSurvivingIndex(
+          anchor: anchor,
+          filtered: filtered,
+          groups: groups,
+        );
+        desiredRelDy = _compactMode ? 8.0 : 10.0;
+      }
+
+      final targetItemKey = _groupSimilar
+          ? 'group_${groups![targetIndex].groupKey}'
+          : 'log_${filtered[targetIndex].id}';
+
+      _scrollToTargetItem(
+        targetIndex: targetIndex,
+        desiredRelDy: desiredRelDy,
+        targetItemKey: targetItemKey,
+        itemCount: itemCount,
+        requestId: requestId,
+      );
+    });
+  }
+
+  int _findClosestSurvivingIndex({
+    required _ScrollAnchor anchor,
+    required List<LogEntry> filtered,
+    required List<LogGroup>? groups,
+  }) {
+    final itemCount = groups != null ? groups.length : filtered.length;
+    if (anchor.logIndex >= 0) {
+      final idToPos = <int, int>{};
+      for (int i = 0; i < _logs.length; i++) {
+        idToPos[_logs[i].id] = i;
+      }
+      var bestIdx = 0;
+      var bestDist = 1 << 30;
+      var bestIsOlderOrEqual = false;
+
+      for (int i = 0; i < itemCount; i++) {
+        final entry = groups != null ? groups[i].newest : filtered[i];
+        final pos = idToPos[entry.id] ?? -1;
+        if (pos < 0) continue;
+        final dist = (pos - anchor.logIndex).abs();
+        final isOlderOrEqual = pos <= anchor.logIndex;
+        if (dist < bestDist ||
+            (dist == bestDist && isOlderOrEqual && !bestIsOlderOrEqual)) {
+          bestDist = dist;
+          bestIdx = i;
+          bestIsOlderOrEqual = isOlderOrEqual;
+        }
+      }
+      return bestIdx;
+    }
+
+    var bestIdx = 0;
+    var bestMs = 1 << 62;
+    for (int i = 0; i < itemCount; i++) {
+      final entry = groups != null ? groups[i].newest : filtered[i];
+      final diff = entry.timestamp.difference(anchor.timestamp).inMilliseconds.abs();
+      if (diff < bestMs) {
+        bestMs = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  void _scrollToTargetItem({
+    required int targetIndex,
+    required double desiredRelDy,
+    required String targetItemKey,
+    required int itemCount,
+    required int requestId,
+    int attempt = 0,
+  }) {
+    if (!mounted || requestId != _anchorRequestId) return;
+    final sc = _autoScrollController.scrollController;
+    if (!sc.hasClients) return;
+    final pos = sc.position;
+
+    final mountedRef = _mountedItems[targetItemKey];
+    if (mountedRef != null && mountedRef.context.mounted) {
+      final ro = mountedRef.context.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.attached) {
+        final viewport = RenderAbstractViewport.of(ro);
+        final revealTopOffset = viewport.getOffsetToReveal(ro, 0.0).offset;
+        final targetOffset = (revealTopOffset - desiredRelDy)
+            .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        _autoScrollController.jumpToProgrammatic(targetOffset, syncAutoScroll: true);
+        return;
+      }
+    }
+
+    if (targetIndex == 0) {
+      _autoScrollController.jumpToProgrammatic(
+        pos.minScrollExtent,
+        syncAutoScroll: true,
+      );
+      return;
+    }
+
+    if (attempt >= 5 || itemCount <= 1) {
+      _autoScrollController.jumpToProgrammatic(sc.offset, syncAutoScroll: true);
+      return;
+    }
+
+    double estimatedOffset;
+    if (_mountedItems.isNotEmpty) {
+      final sortedMounted = _mountedItems.values.toList()
+        ..sort((a, b) => a.index.compareTo(b.index));
+      final firstM = sortedMounted.first;
+      final lastM = sortedMounted.last;
+      final avgHeight = _estimateAverageMountedHeight(sortedMounted);
+      if (targetIndex < firstM.index) {
+        estimatedOffset = sc.offset - (firstM.index - targetIndex) * avgHeight;
+      } else if (targetIndex > lastM.index) {
+        estimatedOffset = sc.offset + (targetIndex - lastM.index) * avgHeight;
+      } else {
+        estimatedOffset = (targetIndex / itemCount) * pos.maxScrollExtent;
+      }
+    } else {
+      estimatedOffset = (targetIndex / itemCount) * pos.maxScrollExtent;
+    }
+
+    final clamped = estimatedOffset.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    _autoScrollController.jumpToProgrammatic(clamped, syncAutoScroll: false);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToTargetItem(
+        targetIndex: targetIndex,
+        desiredRelDy: desiredRelDy,
+        targetItemKey: targetItemKey,
+        itemCount: itemCount,
+        requestId: requestId,
+        attempt: attempt + 1,
+      );
+    });
+  }
+
+  double _estimateAverageMountedHeight(List<_MountedItemRef> sortedMounted) {
+    var total = 0.0;
+    var count = 0;
+    for (final item in sortedMounted) {
+      if (!item.context.mounted) continue;
+      final ro = item.context.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.attached) {
+        total += ro.size.height;
+        count++;
+      }
+    }
+    if (count > 0) return total / count;
+    return _compactMode ? 48.0 : 80.0;
   }
 
   void _resetFilters() {
@@ -298,6 +570,7 @@ class _LogsScreenState extends State<LogsScreen> {
     if (!mounted) return;
     _batchFlushTimer?.cancel();
     _batchFlushTimer = null;
+    _anchorRequestId++;
     setState(() {
       _logs.clear();
       _incomingBatch.clear();
@@ -305,6 +578,8 @@ class _LogsScreenState extends State<LogsScreen> {
       _newEntryIds.clear();
       _expandedKeys.clear();
       _expandedFullGroupKeys.clear();
+      _selectedGroupKey = null;
+      _mountedItems.clear();
       _autoScrollController.autoScroll = true;
       _logs.addAll(VpnService.logHistory);
     });
@@ -513,6 +788,7 @@ class _LogsScreenState extends State<LogsScreen> {
                         return false;
                       },
                       child: ListView.builder(
+                        key: _listViewportKey,
                         controller: _autoScrollController.scrollController,
                         padding: EdgeInsets.all(_compactMode ? 8 : 10),
                         itemCount: itemCount,
@@ -525,17 +801,24 @@ class _LogsScreenState extends State<LogsScreen> {
                               : null;
                           final isLast = index == itemCount - 1;
                           final gap = _compactMode ? 3.0 : 6.0;
-                          final revealKey = _groupSimilar
-                              ? ValueKey('group_${group.groupKey}')
-                              : ValueKey('log_${group.newest.id}');
+                          final itemKeyStr = _groupSimilar
+                              ? 'group_${group.groupKey}'
+                              : 'log_${group.newest.id}';
 
-                          return SmoothLogReveal(
-                            key: revealKey,
-                            animate: _newEntryIds.contains(group.newest.id),
-                            onRevealStarted: () => _newEntryIds.remove(group.newest.id),
-                            child: Padding(
-                              padding: EdgeInsets.only(bottom: isLast ? 0 : gap),
-                              child: _buildLogGroupCard(group, prevGroup),
+                          return _MountedLogItem(
+                            key: ValueKey('mounted_$itemKeyStr'),
+                            itemKey: itemKeyStr,
+                            group: group,
+                            index: index,
+                            registry: _mountedItems,
+                            child: SmoothLogReveal(
+                              key: ValueKey(itemKeyStr),
+                              animate: _newEntryIds.contains(group.newest.id),
+                              onRevealStarted: () => _newEntryIds.remove(group.newest.id),
+                              child: Padding(
+                                padding: EdgeInsets.only(bottom: isLast ? 0 : gap),
+                                child: _buildLogGroupCard(group, prevGroup),
+                              ),
                             ),
                           );
                         },
@@ -695,9 +978,10 @@ class _LogsScreenState extends State<LogsScreen> {
                   value: _groupSimilar,
                   activeColor: AppColors.neonEmerald,
                   onChanged: (val) {
-                    setState(() {
+                    _updateViewMode(() {
                       _groupSimilar = val;
                       _expandedKeys.clear();
+                      _selectedGroupKey = null;
                     });
                     StorageService.setLogsGroupSimilar(val);
                   },
@@ -708,7 +992,7 @@ class _LogsScreenState extends State<LogsScreen> {
                   value: _compactMode,
                   activeColor: AppColors.cyberCyan,
                   onChanged: (val) {
-                    setState(() => _compactMode = val);
+                    _updateViewMode(() => _compactMode = val);
                     StorageService.setLogsCompactMode(val);
                   },
                 ),
@@ -718,7 +1002,7 @@ class _LogsScreenState extends State<LogsScreen> {
                   value: _foldContext,
                   activeColor: AppColors.hologramPurple,
                   onChanged: (val) {
-                    setState(() => _foldContext = val);
+                    _updateViewMode(() => _foldContext = val);
                     StorageService.setLogsFoldContext(val);
                   },
                 ),
@@ -796,8 +1080,13 @@ class _LogsScreenState extends State<LogsScreen> {
     return InkWell(
       onTap: () {
         setState(() {
-          if (!_expandedKeys.remove(group.groupKey)) {
+          if (_expandedKeys.remove(group.groupKey)) {
+            if (_selectedGroupKey == group.groupKey) {
+              _selectedGroupKey = _expandedKeys.isNotEmpty ? _expandedKeys.last : null;
+            }
+          } else {
             _expandedKeys.add(group.groupKey);
+            _selectedGroupKey = group.groupKey;
           }
         });
       },
@@ -1340,4 +1629,99 @@ class _MetadataToken {
 
   final String label;
   final Color accent;
+}
+
+class _MountedItemRef {
+  const _MountedItemRef(this.context, this.group, this.index);
+
+  final BuildContext context;
+  final LogGroup group;
+  final int index;
+}
+
+class _VisibleItemMetrics {
+  const _VisibleItemMetrics({
+    required this.ref,
+    required this.relDy,
+    required this.height,
+  });
+
+  final _MountedItemRef ref;
+  final double relDy;
+  final double height;
+}
+
+class _ScrollAnchor {
+  const _ScrollAnchor({
+    required this.primaryEntryId,
+    required this.entryIds,
+    required this.logIndex,
+    required this.timestamp,
+    required this.relDy,
+  });
+
+  final int primaryEntryId;
+  final Set<int> entryIds;
+  final int logIndex;
+  final DateTime timestamp;
+  final double relDy;
+}
+
+/// Registers mounted list item contexts and indices so filter/mode updates
+/// can anchor scroll position to the selected or first visible item.
+class _MountedLogItem extends StatefulWidget {
+  const _MountedLogItem({
+    super.key,
+    required this.itemKey,
+    required this.group,
+    required this.index,
+    required this.registry,
+    required this.child,
+  });
+
+  final String itemKey;
+  final LogGroup group;
+  final int index;
+  final Map<String, _MountedItemRef> registry;
+  final Widget child;
+
+  @override
+  State<_MountedLogItem> createState() => _MountedLogItemState();
+}
+
+class _MountedLogItemState extends State<_MountedLogItem> {
+  void _register() {
+    widget.registry[widget.itemKey] = _MountedItemRef(
+      context,
+      widget.group,
+      widget.index,
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _register();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MountedLogItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.itemKey != widget.itemKey &&
+        oldWidget.registry[oldWidget.itemKey]?.context == context) {
+      oldWidget.registry.remove(oldWidget.itemKey);
+    }
+    _register();
+  }
+
+  @override
+  void dispose() {
+    if (widget.registry[widget.itemKey]?.context == context) {
+      widget.registry.remove(widget.itemKey);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
