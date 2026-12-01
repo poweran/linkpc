@@ -22,7 +22,11 @@ void main() {
           },
           {'tag': 'direct', 'type': 'direct'},
         ],
-        'route': {'rules': []},
+        'route': {
+          'rules': [
+            {'port': 53, 'action': 'hijack-dns'},
+          ],
+        },
       });
 
       final prepared = jsonDecode(
@@ -43,9 +47,19 @@ void main() {
       final vless = outbounds.first as Map<String, dynamic>;
       expect(vless['tcp_keep_alive'], '30s');
       expect(vless['tcp_keep_alive_interval'], '15s');
-      expect(vless['connect_timeout'], '5s');
+      expect(vless['connect_timeout'], '10s');
       expect((vless['transport'] as Map<String, dynamic>)['idle_timeout'], '15s');
       expect((vless['transport'] as Map<String, dynamic>)['ping_timeout'], '15s');
+
+      final routeRules = (prepared['route']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        routeRules.any((r) => r['action'] == 'hijack-dns' && r['protocol'] == 'dns'),
+        isTrue,
+      );
+      expect(
+        routeRules.any((r) => r['action'] == 'hijack-dns' && r['port'] == 53 && r['protocol'] == null),
+        isFalse,
+      );
     });
 
     test('attaches domain_resolver to hostname DoH dns-remote and upgrades public UDP remote DNS to TCP', () {

@@ -502,18 +502,20 @@ class VpnService {
           : <String, dynamic>{"action": "sniff"};
       rules.insert(1, sniffRule);
 
-      // Ensure DNS hijacking for TUN / transparent proxying so that DNS queries
-      // entering the tunnel are resolved through sing-box's internal DNS engine
-      final bool hasHijackDns = rules.any((r) => r is Map && r['action'] == 'hijack-dns');
-      if (!hasHijackDns) {
+      // Ensure DNS hijacking only catches sniff-verified DNS traffic so malformed
+      // or non-DNS packets on port 53 do not trigger unpack errors in router.
+      rules.removeWhere((r) =>
+          r is Map &&
+          r['action'] == 'hijack-dns' &&
+          r['port'] == 53 &&
+          r['protocol'] == null);
+      final bool hasProtocolHijackDns = rules.any((r) =>
+          r is Map && r['action'] == 'hijack-dns' && r['protocol'] == 'dns');
+      if (!hasProtocolHijackDns) {
         final sniffIdx = rules.indexWhere((r) => r is Map && r['action'] == 'sniff');
         final dnsInsertIdx = sniffIdx >= 0 ? sniffIdx + 1 : 1;
         rules.insert(dnsInsertIdx, {
           "protocol": "dns",
-          "action": "hijack-dns"
-        });
-        rules.insert(dnsInsertIdx + 1, {
-          "port": 53,
           "action": "hijack-dns"
         });
       }
@@ -563,7 +565,7 @@ class VpnService {
           if (_dialerTunedOutboundTypes.contains(obType)) {
             ob['tcp_keep_alive'] ??= '30s';
             ob['tcp_keep_alive_interval'] ??= '15s';
-            ob['connect_timeout'] ??= '5s';
+            ob['connect_timeout'] ??= '10s';
           }
           if (ob['transport'] is Map) {
             final t = ob['transport'] as Map;
