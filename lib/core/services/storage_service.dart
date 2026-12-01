@@ -48,6 +48,30 @@ class StorageService {
     await _prefs?.setString(AppConstants.prefDesktopMode, mode);
   }
 
+  static bool getLogsGroupSimilar() {
+    return _prefs?.getBool(AppConstants.prefLogsGroupSimilar) ?? false;
+  }
+
+  static Future<void> setLogsGroupSimilar(bool val) async {
+    await _prefs?.setBool(AppConstants.prefLogsGroupSimilar, val);
+  }
+
+  static bool getLogsCompactMode() {
+    return _prefs?.getBool(AppConstants.prefLogsCompactMode) ?? false;
+  }
+
+  static Future<void> setLogsCompactMode(bool val) async {
+    await _prefs?.setBool(AppConstants.prefLogsCompactMode, val);
+  }
+
+  static bool getLogsFoldContext() {
+    return _prefs?.getBool(AppConstants.prefLogsFoldContext) ?? false;
+  }
+
+  static Future<void> setLogsFoldContext(bool val) async {
+    await _prefs?.setBool(AppConstants.prefLogsFoldContext, val);
+  }
+
   static Future<void> clearAll() async {
     await _prefs?.clear();
   }

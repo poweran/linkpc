@@ -5,7 +5,10 @@ import 'package:flutter/services.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/models/log_entry.dart';
+import '../../core/services/storage_service.dart';
 import '../../core/services/vpn_service.dart';
+import '../../core/utils/log_compactor.dart';
+import '../widgets/log_toggle_switch.dart';
 import '../widgets/smooth_log_reveal.dart';
 
 class LogsScreen extends StatefulWidget {
@@ -32,7 +35,12 @@ class _LogsScreenState extends State<LogsScreen> {
   final Set<LogCategory> _selectedCategories = {};
   String _searchQuery = '';
   String? _logFilePath;
-  final Set<int> _expandedIds = {};
+  final Set<String> _expandedKeys = {};
+  final Set<String> _expandedFullGroupKeys = {};
+
+  bool _groupSimilar = StorageService.getLogsGroupSimilar();
+  bool _compactMode = StorageService.getLogsCompactMode();
+  bool _foldContext = StorageService.getLogsFoldContext();
 
   @override
   void initState() {
@@ -246,7 +254,7 @@ class _LogsScreenState extends State<LogsScreen> {
     });
   }
 
-  void _copyLogs({required bool asJson}) {
+  void _copyLogs({required String mode}) {
     final allMatching = <LogEntry>[];
     final combined = [..._logs, ..._pausedLogs];
     for (int i = combined.length - 1; i >= 0; i--) {
@@ -259,17 +267,27 @@ class _LogsScreenState extends State<LogsScreen> {
         allMatching.add(entry);
       }
     }
-    final textToCopy = asJson
-        ? allMatching.map((e) => e.toJsonLine()).join('\n')
-        : allMatching.map((e) => e.toFormattedLine()).join('\n');
+
+    final String textToCopy;
+    final String label;
+    switch (mode) {
+      case 'compact':
+        textToCopy = LogCompactor.formatCompactExport(allMatching);
+        label = 'Компактно (${allMatching.length} записей)';
+        break;
+      case 'jsonl':
+        textToCopy = allMatching.map((e) => e.toJsonLine()).join('\n');
+        label = '${allMatching.length} записей (JSONL)';
+        break;
+      default:
+        textToCopy = LogCompactor.formatPlainExport(allMatching);
+        label = 'Plain (${allMatching.length} записей)';
+    }
+
     Clipboard.setData(ClipboardData(text: textToCopy));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          asJson
-              ? 'Скопировано ${allMatching.length} записей (JSONL)'
-              : 'Скопировано ${allMatching.length} записей лога',
-        ),
+        content: Text('Скопировано: $label'),
         backgroundColor: AppColors.cyberCyan,
       ),
     );
@@ -285,10 +303,27 @@ class _LogsScreenState extends State<LogsScreen> {
       _incomingBatch.clear();
       _pausedLogs.clear();
       _newEntryIds.clear();
-      _expandedIds.clear();
+      _expandedKeys.clear();
+      _expandedFullGroupKeys.clear();
       _autoScrollController.autoScroll = true;
       _logs.addAll(VpnService.logHistory);
     });
+  }
+
+  LogGroup _singleEntryGroup(LogEntry entry) {
+    final common = <String, String>{};
+    for (final f in entry.fields.entries) {
+      if (f.key == 'component') continue;
+      common[f.key] = f.value.toString();
+    }
+    return LogGroup(
+      groupKey: 'single_${entry.id}',
+      entries: [entry],
+      displayMessage: entry.message,
+      commonFields: common,
+      variedFields: const {},
+      variedParams: const {},
+    );
   }
 
   Color _levelColor(LogLevel level) {
@@ -331,12 +366,17 @@ class _LogsScreenState extends State<LogsScreen> {
   @override
   Widget build(BuildContext context) {
     final filtered = _filteredLogs;
+    final groups = _groupSimilar ? LogCompactor.groupEntries(filtered) : const <LogGroup>[];
+    final itemCount = _groupSimilar ? groups.length : filtered.length;
     final levelCounts = _levelCounts;
     final categoryCounts = _categoryCounts;
     final isAutoScroll = _autoScrollController.autoScroll;
     final statusSuffix = isAutoScroll
         ? ' • АВТОСКРОЛЛ'
         : (_pausedLogs.isNotEmpty ? ' • ПАУЗА (+${_pausedLogs.length})' : ' • ПАУЗА');
+    final countHeader = _groupSimilar
+        ? '${groups.length} ГРУПП (${filtered.length}/${_logs.length})$statusSuffix'
+        : '${filtered.length} / ${_logs.length} ЗАПИСЕЙ$statusSuffix';
 
     return Scaffold(
       backgroundColor: AppColors.voidBlack,
@@ -357,7 +397,7 @@ class _LogsScreenState extends State<LogsScreen> {
               ),
             ),
             Text(
-              '${filtered.length} / ${_logs.length} ЗАПИСЕЙ$statusSuffix',
+              countHeader,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 color: AppColors.skyBlue,
@@ -389,18 +429,23 @@ class _LogsScreenState extends State<LogsScreen> {
             icon: const Icon(Icons.copy_rounded, color: AppColors.cyberCyan, size: 20),
             tooltip: 'Копировать логи',
             color: AppColors.surface,
-            onSelected: (value) {
-              _copyLogs(asJson: value == 'jsonl');
-            },
-            itemBuilder: (context) => [
-              const PopupMenuItem(
-                value: 'text',
+            onSelected: (value) => _copyLogs(mode: value),
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: 'plain',
                 child: Text(
-                  'Копировать как текст',
+                  'Копировать как Plain (полный текст)',
                   style: TextStyle(color: AppColors.textPrimary, fontSize: 12, fontFamily: 'monospace'),
                 ),
               ),
-              const PopupMenuItem(
+              PopupMenuItem(
+                value: 'compact',
+                child: Text(
+                  'Копировать компактно (без потерь)',
+                  style: TextStyle(color: AppColors.neonEmerald, fontSize: 12, fontFamily: 'monospace'),
+                ),
+              ),
+              PopupMenuItem(
                 value: 'jsonl',
                 child: Text(
                   'Копировать как JSONL',
@@ -458,7 +503,7 @@ class _LogsScreenState extends State<LogsScreen> {
           Expanded(
             child: Container(
               color: AppColors.voidBlack,
-              child: filtered.isEmpty
+              child: itemCount == 0
                   ? _buildEmptyState()
                   : NotificationListener<ScrollStartNotification>(
                       onNotification: (notification) {
@@ -469,18 +514,28 @@ class _LogsScreenState extends State<LogsScreen> {
                       },
                       child: ListView.builder(
                         controller: _autoScrollController.scrollController,
-                        padding: const EdgeInsets.all(10),
-                        itemCount: filtered.length,
+                        padding: EdgeInsets.all(_compactMode ? 8 : 10),
+                        itemCount: itemCount,
                         itemBuilder: (context, index) {
-                          final entry = filtered[index];
-                          final isLast = index == filtered.length - 1;
+                          final group = _groupSimilar
+                              ? groups[index]
+                              : _singleEntryGroup(filtered[index]);
+                          final prevGroup = index > 0
+                              ? (_groupSimilar ? groups[index - 1] : _singleEntryGroup(filtered[index - 1]))
+                              : null;
+                          final isLast = index == itemCount - 1;
+                          final gap = _compactMode ? 3.0 : 6.0;
+                          final revealKey = _groupSimilar
+                              ? ValueKey('group_${group.groupKey}')
+                              : ValueKey('log_${group.newest.id}');
+
                           return SmoothLogReveal(
-                            key: ValueKey('log_${entry.id}'),
-                            animate: _newEntryIds.contains(entry.id),
-                            onRevealStarted: () => _newEntryIds.remove(entry.id),
+                            key: revealKey,
+                            animate: _newEntryIds.contains(group.newest.id),
+                            onRevealStarted: () => _newEntryIds.remove(group.newest.id),
                             child: Padding(
-                              padding: EdgeInsets.only(bottom: isLast ? 0 : 6),
-                              child: _buildLogCard(entry),
+                              padding: EdgeInsets.only(bottom: isLast ? 0 : gap),
+                              child: _buildLogGroupCard(group, prevGroup),
                             ),
                           );
                         },
@@ -630,6 +685,46 @@ class _LogsScreenState extends State<LogsScreen> {
               ],
             ),
           ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                LogToggleSwitch(
+                  label: 'ГРУППИРОВКА',
+                  value: _groupSimilar,
+                  activeColor: AppColors.neonEmerald,
+                  onChanged: (val) {
+                    setState(() {
+                      _groupSimilar = val;
+                      _expandedKeys.clear();
+                    });
+                    StorageService.setLogsGroupSimilar(val);
+                  },
+                ),
+                const SizedBox(width: 6),
+                LogToggleSwitch(
+                  label: 'КОМПАКТНЫЙ ВИД',
+                  value: _compactMode,
+                  activeColor: AppColors.cyberCyan,
+                  onChanged: (val) {
+                    setState(() => _compactMode = val);
+                    StorageService.setLogsCompactMode(val);
+                  },
+                ),
+                const SizedBox(width: 6),
+                LogToggleSwitch(
+                  label: 'СЖАТИЕ ПОВТОРОВ',
+                  value: _foldContext,
+                  activeColor: AppColors.hologramPurple,
+                  onChanged: (val) {
+                    setState(() => _foldContext = val);
+                    StorageService.setLogsFoldContext(val);
+                  },
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -667,18 +762,42 @@ class _LogsScreenState extends State<LogsScreen> {
     );
   }
 
-  Widget _buildLogCard(LogEntry entry) {
-    final levelColor = _levelColor(entry.level);
-    final categoryColor = _categoryColor(entry.category);
-    final isExpanded = _expandedIds.contains(entry.id);
-    final component = entry.fields['component']?.toString();
-    final extraFields = Map<String, dynamic>.from(entry.fields)..remove('component');
+  Widget _buildLogGroupCard(LogGroup group, LogGroup? previousGroup) {
+    final entry = group.newest;
+    final levelColor = _levelColor(group.level);
+    final categoryColor = _categoryColor(group.category);
+    final isExpanded = _expandedKeys.contains(group.groupKey);
+    final component = group.component;
+
+    final sameContextAsPrev = _foldContext &&
+        previousGroup != null &&
+        previousGroup.level == group.level &&
+        LogCompactor.contextSignature(previousGroup.newest) ==
+            LogCompactor.contextSignature(entry);
+    final sameMinuteAsPrev = _foldContext &&
+        previousGroup != null &&
+        group.count == 1 &&
+        previousGroup.count == 1 &&
+        previousGroup.newest.formattedTime.substring(0, 6) ==
+            entry.formattedTime.substring(0, 6);
+
+    final timeLabel = group.count > 1
+        ? (group.hasTimeRange
+            ? '${group.oldest.shortTime}–${group.newest.shortTime}'
+            : group.newest.formattedTime)
+        : (sameMinuteAsPrev
+            ? '··:${entry.formattedTime.substring(6)}'
+            : entry.formattedTime);
+
+    final hasMetadataRow = group.commonFields.isNotEmpty ||
+        group.variedParams.isNotEmpty ||
+        group.variedFields.isNotEmpty;
 
     return InkWell(
       onTap: () {
         setState(() {
-          if (!_expandedIds.remove(entry.id)) {
-            _expandedIds.add(entry.id);
+          if (!_expandedKeys.remove(group.groupKey)) {
+            _expandedKeys.add(group.groupKey);
           }
         });
       },
@@ -697,7 +816,7 @@ class _LogsScreenState extends State<LogsScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Container(
-                width: 3,
+                width: _compactMode ? 2.5 : 3,
                 decoration: BoxDecoration(
                   color: levelColor,
                   borderRadius: const BorderRadius.only(
@@ -708,141 +827,40 @@ class _LogsScreenState extends State<LogsScreen> {
               ),
               Expanded(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: _compactMode ? 7 : 9,
+                    vertical: _compactMode ? 4 : 7,
+                  ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            entry.formattedTime,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 10,
-                              color: AppColors.textMuted,
-                            ),
-                          ),
-                          _buildBadge(entry.level.shortLabel, levelColor),
-                          _buildBadge(entry.category.label, categoryColor),
-                          _buildBadge(entry.tag.toUpperCase(), categoryColor, outlined: true),
-                          if (component != null && component.isNotEmpty)
-                            _buildHighlightedText(
-                              component,
-                              const TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 10,
-                                color: AppColors.skyBlue,
-                              ),
-                            ),
-                        ],
+                      _buildCardHeader(
+                        group: group,
+                        timeLabel: timeLabel,
+                        levelColor: levelColor,
+                        categoryColor: categoryColor,
+                        component: component,
+                        sameContextAsPrev: sameContextAsPrev,
                       ),
-                      const SizedBox(height: 5),
+                      SizedBox(height: _compactMode ? 2.5 : 5),
                       _buildHighlightedText(
-                        entry.message,
+                        group.displayMessage,
                         TextStyle(
                           fontFamily: 'monospace',
-                          fontSize: 11,
-                          color: entry.level == LogLevel.error
+                          fontSize: _compactMode ? 10.5 : 11,
+                          color: group.level == LogLevel.error
                               ? AppColors.error
                               : AppColors.textPrimary,
-                          height: 1.35,
+                          height: _compactMode ? 1.25 : 1.35,
                         ),
                       ),
-                      if (extraFields.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 5,
-                          runSpacing: 4,
-                          children: extraFields.entries.map((field) {
-                            return Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: AppColors.surface,
-                                borderRadius: BorderRadius.circular(4),
-                                border: Border.all(color: AppColors.border),
-                              ),
-                              child: _buildHighlightedText(
-                                '${field.key}=${field.value}',
-                                const TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 9.5,
-                                  color: AppColors.textSecondary,
-                                ),
-                              ),
-                            );
-                          }).toList(),
-                        ),
+                      if (hasMetadataRow) ...[
+                        SizedBox(height: _compactMode ? 3 : 6),
+                        _buildMetadataSection(group),
                       ],
                       if (isExpanded) ...[
                         const SizedBox(height: 8),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: AppColors.voidBlack,
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(color: AppColors.borderSubtle),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Text(
-                                    'STRUCTURED JSON • ${entry.category.label}',
-                                    style: const TextStyle(
-                                      fontFamily: 'monospace',
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.bold,
-                                      color: AppColors.cyberCyan,
-                                    ),
-                                  ),
-                                  InkWell(
-                                    onTap: () {
-                                      final pretty = const JsonEncoder.withIndent('  ').convert(entry.toJson());
-                                      Clipboard.setData(ClipboardData(text: pretty));
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text('JSON запись скопирована'),
-                                          backgroundColor: AppColors.cyberCyan,
-                                        ),
-                                      );
-                                    },
-                                    child: const Row(
-                                      children: [
-                                        Icon(Icons.copy_rounded, size: 12, color: AppColors.cyberCyan),
-                                        SizedBox(width: 4),
-                                        Text(
-                                          'JSON',
-                                          style: TextStyle(
-                                            fontFamily: 'monospace',
-                                            fontSize: 9.5,
-                                            fontWeight: FontWeight.bold,
-                                            color: AppColors.cyberCyan,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 5),
-                              SelectableText(
-                                const JsonEncoder.withIndent('  ').convert(entry.toJson()),
-                                style: const TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 10,
-                                  color: AppColors.textSecondary,
-                                  height: 1.35,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+                        _buildExpandedSection(group),
                       ],
                     ],
                   ),
@@ -851,6 +869,360 @@ class _LogsScreenState extends State<LogsScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildCardHeader({
+    required LogGroup group,
+    required String timeLabel,
+    required Color levelColor,
+    required Color categoryColor,
+    required String? component,
+    required bool sameContextAsPrev,
+  }) {
+    final entry = group.newest;
+    return Wrap(
+      spacing: _compactMode ? 5 : 6,
+      runSpacing: _compactMode ? 2 : 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(
+          timeLabel,
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: _compactMode ? 9.5 : 10,
+            color: AppColors.textMuted,
+          ),
+        ),
+        if (_compactMode)
+          Text(
+            entry.level.shortLabel,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              fontWeight: FontWeight.bold,
+              color: levelColor,
+            ),
+          )
+        else
+          _buildBadge(entry.level.shortLabel, levelColor),
+        if (group.count > 1)
+          _buildBadge('×${group.count}', AppColors.neonEmerald),
+        if (sameContextAsPrev)
+          const Text(
+            '↳',
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 10,
+              color: AppColors.textMuted,
+            ),
+          )
+        else if (_compactMode)
+          _buildHighlightedText(
+            LogCompactor.compactContextLabel(entry),
+            TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              color: categoryColor,
+            ),
+          )
+        else ...[
+          _buildBadge(entry.category.label, categoryColor),
+          _buildBadge(entry.tag.toUpperCase(), categoryColor, outlined: true),
+          if (component != null && component.isNotEmpty)
+            _buildHighlightedText(
+              component,
+              const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 10,
+                color: AppColors.skyBlue,
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildMetadataSection(LogGroup group) {
+    final tokens = <_MetadataToken>[];
+
+    for (final p in group.variedParams.entries) {
+      tokens.add(_MetadataToken(
+        label: '${p.key}: ${_formatPreviewValues(p.value)}',
+        accent: AppColors.cyberCyan,
+      ));
+    }
+    for (final f in group.commonFields.entries) {
+      final val = _compactMode ? LogCompactor.shortenDisplayValue(f.value) : f.value;
+      tokens.add(_MetadataToken(
+        label: '${f.key}=$val',
+        accent: AppColors.textSecondary,
+      ));
+    }
+    for (final f in group.variedFields.entries) {
+      tokens.add(_MetadataToken(
+        label: '${f.key}: ${_formatPreviewValues(f.value)}',
+        accent: AppColors.skyBlue,
+      ));
+    }
+
+    if (_compactMode) {
+      return Wrap(
+        spacing: 8,
+        runSpacing: 2,
+        children: tokens.map((t) {
+          return _buildHighlightedText(
+            t.label,
+            TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9,
+              color: t.accent,
+            ),
+          );
+        }).toList(),
+      );
+    }
+
+    return Wrap(
+      spacing: 5,
+      runSpacing: 4,
+      children: tokens.map((t) {
+        final isHighlighted = t.accent != AppColors.textSecondary;
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(
+            color: AppColors.surface,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(
+              color: isHighlighted ? t.accent.withOpacity(0.45) : AppColors.border,
+            ),
+          ),
+          child: _buildHighlightedText(
+            t.label,
+            TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              color: t.accent,
+            ),
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  String _formatPreviewValues(Map<String, int> counts) {
+    final q = _searchQuery.trim().toLowerCase();
+    final formatted = LogCompactor.formatValueCounts(counts);
+    final ordered = q.isEmpty
+        ? formatted
+        : [
+            ...formatted.where((s) => s.toLowerCase().contains(q)),
+            ...formatted.where((s) => !s.toLowerCase().contains(q)),
+          ];
+
+    const maxPreview = 5;
+    final shortened = ordered
+        .take(maxPreview)
+        .map((v) => _compactMode ? LogCompactor.shortenDisplayValue(v) : v)
+        .toList();
+    if (ordered.length > maxPreview) {
+      shortened.add('+${ordered.length - maxPreview}');
+    }
+    return shortened.join(', ');
+  }
+
+  Widget _buildExpandedSection(LogGroup group) {
+    if (group.count == 1) {
+      final entry = group.newest;
+      final pretty = const JsonEncoder.withIndent('  ').convert(entry.toJson());
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: AppColors.voidBlack,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: AppColors.borderSubtle),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'STRUCTURED JSON • ${entry.category.label}',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.cyberCyan,
+                  ),
+                ),
+                _buildCopySmallButton(
+                  label: 'JSON',
+                  textToCopy: pretty,
+                  snackMessage: 'JSON запись скопирована',
+                ),
+              ],
+            ),
+            const SizedBox(height: 5),
+            SelectableText(
+              pretty,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 10,
+                color: AppColors.textSecondary,
+                height: 1.35,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final showAll = _expandedFullGroupKeys.contains(group.groupKey);
+    const previewCap = 40;
+    final visibleEntries =
+        showAll || group.entries.length <= previewCap
+            ? group.entries
+            : group.entries.sublist(0, previewCap);
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: AppColors.voidBlack,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: AppColors.borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'ВХОЖДЕНИЙ В ГРУППУ: ${group.count}',
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.neonEmerald,
+                ),
+              ),
+              Row(
+                children: [
+                  _buildCopySmallButton(
+                    label: 'PLAIN',
+                    textToCopy: LogCompactor.formatPlainExport(group.entries),
+                    snackMessage: 'Скопировано ${group.count} записей группы (Plain)',
+                  ),
+                  const SizedBox(width: 10),
+                  _buildCopySmallButton(
+                    label: 'КОМПАКТ',
+                    textToCopy: LogCompactor.formatCompactExport(group.entries),
+                    snackMessage: 'Скопирована компактная сводка группы',
+                  ),
+                ],
+              ),
+            ],
+          ),
+          if (group.variedParams.isNotEmpty || group.variedFields.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            for (final p in group.variedParams.entries)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: SelectableText(
+                  '${p.key}: ${LogCompactor.formatValueCounts(p.value, collapseContiguousInts: false).join(', ')}',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 9.5,
+                    color: AppColors.cyberCyan,
+                  ),
+                ),
+              ),
+            for (final f in group.variedFields.entries)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: SelectableText(
+                  '${f.key}: ${LogCompactor.formatValueCounts(f.value, collapseContiguousInts: false).join(', ')}',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 9.5,
+                    color: AppColors.skyBlue,
+                  ),
+                ),
+              ),
+          ],
+          const Divider(height: 12, color: AppColors.border),
+          for (final item in visibleEntries)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 3),
+              child: SelectableText(
+                item.toFormattedLine(),
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 9.5,
+                  color: AppColors.textSecondary,
+                  height: 1.3,
+                ),
+              ),
+            ),
+          if (!showAll && group.entries.length > previewCap)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: InkWell(
+                onTap: () {
+                  setState(() {
+                    _expandedFullGroupKeys.add(group.groupKey);
+                  });
+                },
+                child: Text(
+                  'ПОКАЗАТЬ ВСЕ ${group.entries.length} ЗАПИСЕЙ',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.cyberCyan,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCopySmallButton({
+    required String label,
+    required String textToCopy,
+    required String snackMessage,
+  }) {
+    return InkWell(
+      onTap: () {
+        Clipboard.setData(ClipboardData(text: textToCopy));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(snackMessage),
+            backgroundColor: AppColors.cyberCyan,
+          ),
+        );
+      },
+      child: Row(
+        children: [
+          const Icon(Icons.copy_rounded, size: 12, color: AppColors.cyberCyan),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              fontWeight: FontWeight.bold,
+              color: AppColors.cyberCyan,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -961,4 +1333,11 @@ class _LogsScreenState extends State<LogsScreen> {
       ),
     );
   }
+}
+
+class _MetadataToken {
+  const _MetadataToken({required this.label, required this.accent});
+
+  final String label;
+  final Color accent;
 }

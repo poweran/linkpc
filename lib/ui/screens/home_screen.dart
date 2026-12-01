@@ -14,8 +14,10 @@ import '../../core/services/speed_test_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/vpn_service.dart';
 import '../../core/utils/formatters.dart';
+import '../../core/utils/log_compactor.dart';
 import '../widgets/connect_power_button.dart';
 import '../widgets/cyber_card.dart';
+import '../widgets/log_toggle_switch.dart';
 import '../widgets/multidimensional_space.dart';
 import '../widgets/smooth_log_reveal.dart';
 import '../widgets/status_badge.dart';
@@ -58,6 +60,9 @@ class _HomeScreenState extends State<HomeScreen>
   List<LogEntry> _miniLogs = [];
   final Set<int> _newMiniLogIds = {};
   late final LogAutoScrollController _miniLogsAutoScroll;
+  bool _miniGroupSimilar = StorageService.getLogsGroupSimilar();
+  bool _miniCompactMode = StorageService.getLogsCompactMode();
+  bool _miniFoldContext = StorageService.getLogsFoldContext();
   Timer? _pingTimer;
   bool _isPingRunning = false;
   bool _isSpeedTestRunning = false;
@@ -799,6 +804,9 @@ class _HomeScreenState extends State<HomeScreen>
       _miniLogsAutoScroll.autoScroll = true;
     }
     setState(() {
+      _miniGroupSimilar = StorageService.getLogsGroupSimilar();
+      _miniCompactMode = StorageService.getLogsCompactMode();
+      _miniFoldContext = StorageService.getLogsFoldContext();
       _recentLogs = List.of(VpnService.recentLogs);
       if (_miniLogsAutoScroll.autoScroll) {
         _applyLatestMiniLogs(animateNew: false);
@@ -813,8 +821,54 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  LogGroup _singleMiniGroup(LogEntry entry) {
+    final common = <String, String>{};
+    for (final f in entry.fields.entries) {
+      if (f.key == 'component') continue;
+      common[f.key] = f.value.toString();
+    }
+    return LogGroup(
+      groupKey: 'mini_single_${entry.id}',
+      entries: [entry],
+      displayMessage: entry.message,
+      commonFields: common,
+      variedFields: const {},
+      variedParams: const {},
+    );
+  }
+
+  void _copyAllHistory(String mode) {
+    final newestFirst = VpnService.logHistory.reversed.toList(growable: false);
+    final String text;
+    final String label;
+    switch (mode) {
+      case 'compact':
+        text = LogCompactor.formatCompactExport(newestFirst);
+        label = 'Компактно (${newestFirst.length} записей)';
+        break;
+      case 'jsonl':
+        text = newestFirst.map((e) => e.toJsonLine()).join('\n');
+        label = '${newestFirst.length} записей (JSONL)';
+        break;
+      default:
+        text = LogCompactor.formatPlainExport(newestFirst);
+        label = 'Plain (${newestFirst.length} записей)';
+    }
+
+    Clipboard.setData(ClipboardData(text: text));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Скопировано: $label'),
+        backgroundColor: AppColors.cyberCyan,
+      ),
+    );
+  }
+
   Widget _buildDiagnosticsCard() {
     final hasErrors = _recentLogs.any((entry) => entry.level == LogLevel.error);
+    final miniGroups =
+        _miniGroupSimilar ? LogCompactor.groupEntries(_miniLogs) : const <LogGroup>[];
+    final miniItemCount = _miniGroupSimilar ? miniGroups.length : _miniLogs.length;
 
     return CyberCard(
       child: Column(
@@ -883,7 +937,47 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                LogToggleSwitch(
+                  label: 'ГРУПП.',
+                  value: _miniGroupSimilar,
+                  activeColor: AppColors.neonEmerald,
+                  compact: true,
+                  onChanged: (val) {
+                    setState(() => _miniGroupSimilar = val);
+                    StorageService.setLogsGroupSimilar(val);
+                  },
+                ),
+                const SizedBox(width: 6),
+                LogToggleSwitch(
+                  label: 'КОМПАКТ',
+                  value: _miniCompactMode,
+                  activeColor: AppColors.cyberCyan,
+                  compact: true,
+                  onChanged: (val) {
+                    setState(() => _miniCompactMode = val);
+                    StorageService.setLogsCompactMode(val);
+                  },
+                ),
+                const SizedBox(width: 6),
+                LogToggleSwitch(
+                  label: 'СЖАТИЕ',
+                  value: _miniFoldContext,
+                  activeColor: AppColors.hologramPurple,
+                  compact: true,
+                  onChanged: (val) {
+                    setState(() => _miniFoldContext = val);
+                    StorageService.setLogsFoldContext(val);
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
           Container(
             width: double.infinity,
             height: 132,
@@ -892,7 +986,7 @@ class _HomeScreenState extends State<HomeScreen>
               color: AppColors.voidBlack,
               border: Border.all(color: AppColors.border),
             ),
-            child: _miniLogs.isEmpty
+            child: miniItemCount == 0
                 ? const Align(
                     alignment: Alignment.topLeft,
                     child: Text(
@@ -917,14 +1011,25 @@ class _HomeScreenState extends State<HomeScreen>
                         controller: _miniLogsAutoScroll.scrollController,
                         physics: const ClampingScrollPhysics(),
                         padding: EdgeInsets.zero,
-                        itemCount: _miniLogs.length,
+                        itemCount: miniItemCount,
                         itemBuilder: (context, index) {
-                          final entry = _miniLogs[index];
+                          final group = _miniGroupSimilar
+                              ? miniGroups[index]
+                              : _singleMiniGroup(_miniLogs[index]);
+                          final prevGroup = index > 0
+                              ? (_miniGroupSimilar
+                                  ? miniGroups[index - 1]
+                                  : _singleMiniGroup(_miniLogs[index - 1]))
+                              : null;
+                          final key = _miniGroupSimilar
+                              ? ValueKey('mini_group_${group.groupKey}')
+                              : ValueKey('mini_log_${group.newest.id}');
+
                           return SmoothLogReveal(
-                            key: ValueKey('mini_log_${entry.id}'),
-                            animate: _newMiniLogIds.contains(entry.id),
-                            onRevealStarted: () => _newMiniLogIds.remove(entry.id),
-                            child: _buildMiniLogRow(entry),
+                            key: key,
+                            animate: _newMiniLogIds.contains(group.newest.id),
+                            onRevealStarted: () => _newMiniLogIds.remove(group.newest.id),
+                            child: _buildMiniLogRow(group, prevGroup),
                           );
                         },
                       ),
@@ -936,26 +1041,44 @@ class _HomeScreenState extends State<HomeScreen>
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                'Записей в буфере: ${VpnService.logHistory.length}',
+                _miniGroupSimilar
+                    ? 'Групп: $miniItemCount (всего: ${VpnService.logHistory.length})'
+                    : 'Записей в буфере: ${VpnService.logHistory.length}',
                 style: const TextStyle(color: AppColors.textMuted, fontSize: 9.5, fontFamily: 'monospace'),
               ),
-              InkWell(
-                onTap: () {
-                  final text = VpnService.logHistory.reversed.map((e) => e.toFormattedLine()).join('\n');
-                  Clipboard.setData(ClipboardData(text: text));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Все логи скопированы в буфер обмена'),
-                      backgroundColor: AppColors.cyberCyan,
+              PopupMenuButton<String>(
+                padding: EdgeInsets.zero,
+                color: AppColors.surface,
+                onSelected: _copyAllHistory,
+                itemBuilder: (context) => const [
+                  PopupMenuItem(
+                    value: 'plain',
+                    child: Text(
+                      'Копировать Plain (полный)',
+                      style: TextStyle(color: AppColors.textPrimary, fontSize: 11.5, fontFamily: 'monospace'),
                     ),
-                  );
-                },
+                  ),
+                  PopupMenuItem(
+                    value: 'compact',
+                    child: Text(
+                      'Копировать компактно',
+                      style: TextStyle(color: AppColors.neonEmerald, fontSize: 11.5, fontFamily: 'monospace'),
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'jsonl',
+                    child: Text(
+                      'Копировать JSONL',
+                      style: TextStyle(color: AppColors.cyberCyan, fontSize: 11.5, fontFamily: 'monospace'),
+                    ),
+                  ),
+                ],
                 child: const Row(
                   children: [
                     Icon(Icons.copy_rounded, color: AppColors.cyberCyan, size: 12),
                     SizedBox(width: 4),
                     Text(
-                      'СКОПИРОВАТЬ',
+                      'СКОПИРОВАТЬ ▾',
                       style: TextStyle(color: AppColors.cyberCyan, fontSize: 10, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
                     ),
                   ],
@@ -968,7 +1091,8 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _buildMiniLogRow(LogEntry entry) {
+  Widget _buildMiniLogRow(LogGroup group, LogGroup? prevGroup) {
+    final entry = group.newest;
     final color = entry.level == LogLevel.error
         ? AppColors.error
         : (entry.level == LogLevel.warn
@@ -976,20 +1100,64 @@ class _HomeScreenState extends State<HomeScreen>
             : (entry.category == LogCategory.network
                 ? AppColors.neonEmerald
                 : AppColors.textSecondary));
+
+    final sameContextAsPrev = _miniFoldContext &&
+        prevGroup != null &&
+        prevGroup.level == group.level &&
+        LogCompactor.contextSignature(prevGroup.newest) ==
+            LogCompactor.contextSignature(entry);
+    final sameMinuteAsPrev = _miniFoldContext &&
+        prevGroup != null &&
+        group.count == 1 &&
+        prevGroup.count == 1 &&
+        prevGroup.newest.shortTime.substring(0, 5) == entry.shortTime.substring(0, 5);
+
+    final timeStr = sameMinuteAsPrev
+        ? '··:${entry.shortTime.substring(6)}'
+        : entry.shortTime;
+
+    final inlineDetails = <String>[];
+    for (final p in group.variedParams.entries) {
+      final vals = LogCompactor.formatValueCounts(p.value).take(3).join(', ');
+      final suffix = p.value.length > 3 ? ', +${p.value.length - 3}' : '';
+      inlineDetails.add('${p.key}=$vals$suffix');
+    }
+    if (_miniCompactMode) {
+      for (final f in group.commonFields.entries) {
+        inlineDetails.add('${f.key}=${LogCompactor.shortenDisplayValue(f.value)}');
+      }
+      for (final f in group.variedFields.entries) {
+        final vals = LogCompactor.formatValueCounts(f.value).take(2).join(', ');
+        final suffix = f.value.length > 2 ? ', +${f.value.length - 2}' : '';
+        inlineDetails.add('${f.key}=$vals$suffix');
+      }
+    }
+
+    final prefixTag = sameContextAsPrev
+        ? '↳'
+        : (_miniCompactMode
+            ? (group.component ?? entry.tag)
+            : entry.tag);
+    final msgText = inlineDetails.isEmpty
+        ? (sameContextAsPrev ? '↳ ${group.displayMessage}' : '[$prefixTag] ${group.displayMessage}')
+        : (sameContextAsPrev
+            ? '↳ ${group.displayMessage} • ${inlineDetails.join(' ')}'
+            : '[$prefixTag] ${group.displayMessage} • ${inlineDetails.join(' ')}');
+
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
+      padding: EdgeInsets.symmetric(vertical: _miniCompactMode ? 1.2 : 2),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            entry.shortTime,
+            timeStr,
             style: const TextStyle(
               fontFamily: 'monospace',
               fontSize: 9.5,
               color: AppColors.textMuted,
             ),
           ),
-          const SizedBox(width: 5),
+          const SizedBox(width: 4),
           Text(
             '[${entry.level.shortLabel}]',
             style: TextStyle(
@@ -999,16 +1167,28 @@ class _HomeScreenState extends State<HomeScreen>
               color: color,
             ),
           ),
-          const SizedBox(width: 5),
+          if (group.count > 1) ...[
+            const SizedBox(width: 4),
+            Text(
+              '×${group.count}',
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 9.5,
+                fontWeight: FontWeight.bold,
+                color: AppColors.neonEmerald,
+              ),
+            ),
+          ],
+          const SizedBox(width: 4),
           Expanded(
             child: Text(
-              '[${entry.tag}] ${entry.message}',
+              msgText,
               style: TextStyle(
                 fontFamily: 'monospace',
                 fontSize: 9.5,
                 color: color,
               ),
-              maxLines: 2,
+              maxLines: _miniCompactMode ? 1 : 2,
               overflow: TextOverflow.ellipsis,
             ),
           ),
