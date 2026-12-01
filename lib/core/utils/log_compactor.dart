@@ -1,4 +1,3 @@
-import 'dart:collection';
 import '../models/log_entry.dart';
 
 /// A single dynamic parameter extracted from a log message template.
@@ -195,7 +194,7 @@ class LogCompactor {
   static List<LogGroup> groupEntries(List<LogEntry> newestFirstEntries) {
     if (newestFirstEntries.isEmpty) return const [];
 
-    final buckets = LinkedHashMap<String, List<_ParsedEntry>>();
+    final buckets = <String, List<_ParsedEntry>>{};
 
     for (final entry in newestFirstEntries) {
       final pattern = extractPattern(entry.message);
