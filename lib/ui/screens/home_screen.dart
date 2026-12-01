@@ -821,21 +821,8 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  LogGroup _singleMiniGroup(LogEntry entry) {
-    final common = <String, String>{};
-    for (final f in entry.fields.entries) {
-      if (f.key == 'component') continue;
-      common[f.key] = f.value.toString();
-    }
-    return LogGroup(
-      groupKey: 'mini_single_${entry.id}',
-      entries: [entry],
-      displayMessage: entry.message,
-      commonFields: common,
-      variedFields: const {},
-      variedParams: const {},
-    );
-  }
+  LogGroup _singleMiniGroup(LogEntry entry) =>
+      LogCompactor.singleGroup(entry, groupKey: 'mini_single_${entry.id}');
 
   void _copyAllHistory(String mode) {
     final newestFirst = VpnService.logHistory.reversed.toList(growable: false);
@@ -1116,36 +1103,26 @@ class _HomeScreenState extends State<HomeScreen>
         ? '··:${entry.shortTime.substring(6)}'
         : entry.shortTime;
 
-    final inlineDetails = <String>[];
-    for (final p in group.variedParams.entries) {
-      final vals = LogCompactor.formatValueCounts(p.value).take(3).join(', ');
-      final suffix = p.value.length > 3 ? ', +${p.value.length - 3}' : '';
-      inlineDetails.add('${p.key}=$vals$suffix');
-    }
-    if (_miniCompactMode) {
-      for (final f in group.commonFields.entries) {
-        inlineDetails.add('${f.key}=${LogCompactor.shortenDisplayValue(f.value)}');
-      }
-      for (final f in group.variedFields.entries) {
-        final vals = LogCompactor.formatValueCounts(f.value).take(2).join(', ');
-        final suffix = f.value.length > 2 ? ', +${f.value.length - 2}' : '';
-        inlineDetails.add('${f.key}=$vals$suffix');
-      }
-    }
-
     final prefixTag = sameContextAsPrev
         ? '↳'
         : (_miniCompactMode
             ? (group.component ?? entry.tag)
             : entry.tag);
-    final msgText = inlineDetails.isEmpty
-        ? (sameContextAsPrev ? '↳ ${group.displayMessage}' : '[$prefixTag] ${group.displayMessage}')
-        : (sameContextAsPrev
-            ? '↳ ${group.displayMessage} • ${inlineDetails.join(' ')}'
-            : '[$prefixTag] ${group.displayMessage} • ${inlineDetails.join(' ')}');
+
+    final topBucket = group.valueBuckets.isNotEmpty ? group.valueBuckets.first : null;
+    final topSummary = topBucket != null
+        ? '${LogCompactor.shortenDisplayValue(topBucket.value)}'
+            '${topBucket.count > 1 ? ' ×${topBucket.count}' : ''}'
+            '${group.valueBuckets.length > 1 ? ' (+${group.valueBuckets.length - 1})' : ''}'
+        : null;
+
+    final msgText = sameContextAsPrev
+        ? '↳ ${group.displayMessage}'
+        : '[$prefixTag] ${group.displayMessage}';
+    final elapsedText = group.elapsedStats?.rangeLabel;
 
     return Padding(
-      padding: EdgeInsets.symmetric(vertical: _miniCompactMode ? 1.2 : 2),
+      padding: EdgeInsets.symmetric(vertical: _miniCompactMode ? 1.5 : 2.5),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1181,17 +1158,46 @@ class _HomeScreenState extends State<HomeScreen>
           ],
           const SizedBox(width: 4),
           Expanded(
-            child: Text(
-              msgText,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 9.5,
-                color: color,
-              ),
-              maxLines: _miniCompactMode ? 1 : 2,
-              overflow: TextOverflow.ellipsis,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _miniCompactMode && topSummary != null
+                      ? '$msgText · $topSummary'
+                      : msgText,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 9.5,
+                    color: color,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (!_miniCompactMode && topSummary != null)
+                  Text(
+                    '  ↳ $topSummary',
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 8.5,
+                      color: AppColors.cyberCyan,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+              ],
             ),
           ),
+          if (elapsedText != null) ...[
+            const SizedBox(width: 6),
+            Text(
+              elapsedText,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 8.5,
+                color: AppColors.textMuted,
+              ),
+            ),
+          ],
         ],
       ),
     );

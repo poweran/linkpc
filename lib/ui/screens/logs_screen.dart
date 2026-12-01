@@ -35,9 +35,11 @@ class _LogsScreenState extends State<LogsScreen> {
   final Set<LogLevel> _selectedLevels = {};
   final Set<LogCategory> _selectedCategories = {};
   String _searchQuery = '';
+  String? _connFilter;
   String? _logFilePath;
   final Set<String> _expandedKeys = {};
   final Set<String> _expandedFullGroupKeys = {};
+  final Map<String, int> _expandedTabByGroup = {};
   String? _selectedGroupKey;
 
   final GlobalKey _listViewportKey = GlobalKey();
@@ -117,11 +119,16 @@ class _LogsScreenState extends State<LogsScreen> {
 
     if (!animateMatches) return;
 
-    final matching = additions.where((entry) => entry.matches(
-      levels: _selectedLevels,
-      categories: _selectedCategories,
-      query: _searchQuery,
-    )).toList();
+    final matching = additions.where((entry) {
+      if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+        return false;
+      }
+      return entry.matches(
+        levels: _selectedLevels,
+        categories: _selectedCategories,
+        query: _searchQuery,
+      );
+    }).toList();
 
     if (matching.isNotEmpty && matching.length <= _maxAnimatedBatch) {
       for (final entry in matching) {
@@ -180,6 +187,9 @@ class _LogsScreenState extends State<LogsScreen> {
     final result = <LogEntry>[];
     for (int i = _logs.length - 1; i >= 0; i--) {
       final entry = _logs[i];
+      if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+        continue;
+      }
       if (entry.matches(
         levels: _selectedLevels,
         categories: _selectedCategories,
@@ -196,6 +206,9 @@ class _LogsScreenState extends State<LogsScreen> {
       for (final level in LogLevel.values) level: 0,
     };
     for (final entry in _logs) {
+      if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+        continue;
+      }
       if (_selectedCategories.isNotEmpty && !_selectedCategories.contains(entry.category)) {
         continue;
       }
@@ -212,6 +225,9 @@ class _LogsScreenState extends State<LogsScreen> {
       for (final cat in LogCategory.values) cat: 0,
     };
     for (final entry in _logs) {
+      if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+        continue;
+      }
       if (_selectedLevels.isNotEmpty && !_selectedLevels.contains(entry.level)) {
         continue;
       }
@@ -224,7 +240,10 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   bool get _hasActiveFilters =>
-      _selectedLevels.isNotEmpty || _selectedCategories.isNotEmpty || _searchQuery.trim().isNotEmpty;
+      _selectedLevels.isNotEmpty ||
+      _selectedCategories.isNotEmpty ||
+      _searchQuery.trim().isNotEmpty ||
+      _connFilter != null;
 
   void _updateFilter(VoidCallback mutate) {
     final anchor = _captureScrollAnchor();
@@ -504,6 +523,7 @@ class _LogsScreenState extends State<LogsScreen> {
       _selectedLevels.clear();
       _selectedCategories.clear();
       _searchQuery = '';
+      _connFilter = null;
       _searchController.clear();
     });
   }
@@ -513,6 +533,9 @@ class _LogsScreenState extends State<LogsScreen> {
     final combined = [..._logs, ..._pausedLogs];
     for (int i = combined.length - 1; i >= 0; i--) {
       final entry = combined[i];
+      if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+        continue;
+      }
       if (entry.matches(
         levels: _selectedLevels,
         categories: _selectedCategories,
@@ -560,6 +583,7 @@ class _LogsScreenState extends State<LogsScreen> {
       _newEntryIds.clear();
       _expandedKeys.clear();
       _expandedFullGroupKeys.clear();
+      _expandedTabByGroup.clear();
       _selectedGroupKey = null;
       _mountedItems.clear();
       _autoScrollController.autoScroll = true;
@@ -567,21 +591,8 @@ class _LogsScreenState extends State<LogsScreen> {
     });
   }
 
-  LogGroup _singleEntryGroup(LogEntry entry) {
-    final common = <String, String>{};
-    for (final f in entry.fields.entries) {
-      if (f.key == 'component') continue;
-      common[f.key] = f.value.toString();
-    }
-    return LogGroup(
-      groupKey: 'single_${entry.id}',
-      entries: [entry],
-      displayMessage: entry.message,
-      commonFields: common,
-      variedFields: const {},
-      variedParams: const {},
-    );
-  }
+  LogGroup _singleEntryGroup(LogEntry entry) =>
+      LogCompactor.singleGroup(entry, groupKey: 'single_${entry.id}');
 
   Color _levelColor(LogLevel level) {
     switch (level) {
@@ -995,6 +1006,42 @@ class _LogsScreenState extends State<LogsScreen> {
               ],
             ),
           ),
+          if (_connFilter != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: AppColors.skyBlue.withOpacity(0.14),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: AppColors.skyBlue.withOpacity(0.5)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.timeline_rounded, size: 13, color: AppColors.skyBlue),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'ТРАССА СОЕДИНЕНИЯ: #$_connFilter',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.skyBlue,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () => _updateFilter(() => _connFilter = null),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      child: Icon(Icons.close_rounded, size: 14, color: AppColors.skyBlue),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1059,9 +1106,9 @@ class _LogsScreenState extends State<LogsScreen> {
             ? '··:${entry.formattedTime.substring(6)}'
             : entry.formattedTime);
 
-    final hasMetadataRow = group.commonFields.isNotEmpty ||
-        group.variedParams.isNotEmpty ||
-        group.variedFields.isNotEmpty;
+    final hasPreview = group.valueBuckets.isNotEmpty ||
+        group.diagnosticCommonFields.isNotEmpty ||
+        (group.count > 1 && group.diagnosticVariedFields.isNotEmpty);
 
     return InkWell(
       onTap: () {
@@ -1118,7 +1165,7 @@ class _LogsScreenState extends State<LogsScreen> {
                         sameContextAsPrev: sameContextAsPrev,
                       ),
                       SizedBox(height: _compactMode ? 2.5 : 5),
-                      _buildHighlightedText(
+                      _buildMessageText(
                         group.displayMessage,
                         TextStyle(
                           fontFamily: 'monospace',
@@ -1129,9 +1176,9 @@ class _LogsScreenState extends State<LogsScreen> {
                           height: _compactMode ? 1.25 : 1.35,
                         ),
                       ),
-                      if (hasMetadataRow) ...[
+                      if (hasPreview) ...[
                         SizedBox(height: _compactMode ? 3 : 6),
-                        _buildMetadataSection(group),
+                        _buildGroupPreview(group),
                       ],
                       if (isExpanded) ...[
                         const SizedBox(height: 8),
@@ -1157,19 +1204,22 @@ class _LogsScreenState extends State<LogsScreen> {
     required bool sameContextAsPrev,
   }) {
     final entry = group.newest;
-    return Wrap(
-      spacing: _compactMode ? 5 : 6,
-      runSpacing: _compactMode ? 2 : 4,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    final elapsedStats = group.elapsedStats;
+    final singleConn = group.singleConnId;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         Text(
           timeLabel,
           style: TextStyle(
             fontFamily: 'monospace',
-            fontSize: _compactMode ? 9.5 : 10,
+            fontSize: _compactMode ? 9 : 9.5,
             color: AppColors.textMuted,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
+        SizedBox(width: _compactMode ? 5 : 6),
         if (_compactMode)
           Text(
             entry.level.shortLabel,
@@ -1182,166 +1232,460 @@ class _LogsScreenState extends State<LogsScreen> {
           )
         else
           _buildBadge(entry.level.shortLabel, levelColor),
-        if (group.count > 1)
+        if (group.count > 1) ...[
+          const SizedBox(width: 5),
           _buildBadge('×${group.count}', AppColors.neonEmerald),
-        if (sameContextAsPrev)
-          const Text(
-            '↳',
-            style: TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 10,
-              color: AppColors.textMuted,
-            ),
-          )
-        else if (_compactMode)
-          _buildHighlightedText(
-            LogCompactor.compactContextLabel(entry),
-            TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 9.5,
-              color: categoryColor,
-            ),
-          )
-        else ...[
-          _buildBadge(entry.category.label, categoryColor),
-          _buildBadge(entry.tag.toUpperCase(), categoryColor, outlined: true),
-          if (component != null && component.isNotEmpty)
-            _buildHighlightedText(
-              component,
-              const TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 10,
-                color: AppColors.skyBlue,
-              ),
-            ),
+        ],
+        const SizedBox(width: 6),
+        Expanded(
+          child: sameContextAsPrev
+              ? const Text(
+                  '↳',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10,
+                    color: AppColors.textMuted,
+                  ),
+                )
+              : Row(
+                  children: [
+                    if (!_compactMode) ...[
+                      _buildBadge(entry.category.label, categoryColor),
+                      const SizedBox(width: 5),
+                    ],
+                    Expanded(
+                      child: _buildHighlightedText(
+                        _compactMode
+                            ? LogCompactor.compactContextLabel(entry)
+                            : (component != null && component.isNotEmpty
+                                ? (entry.tag.toLowerCase() == 'box'
+                                    ? component
+                                    : '${entry.tag} · $component')
+                                : entry.tag),
+                        TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: _compactMode ? 9.5 : 10,
+                          color: _compactMode
+                              ? categoryColor
+                              : (component != null && component.isNotEmpty
+                                  ? AppColors.skyBlue
+                                  : categoryColor),
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        if (elapsedStats != null) ...[
+          const SizedBox(width: 6),
+          _buildLatencyPill(elapsedStats),
+        ],
+        if (singleConn != null) ...[
+          const SizedBox(width: 5),
+          _buildConnPill(singleConn),
         ],
       ],
     );
   }
 
-  Widget _buildMetadataSection(LogGroup group) {
-    final tokens = <_MetadataToken>[];
+  Widget _buildGroupPreview(LogGroup group) {
+    final buckets = group.valueBuckets;
+    final diagCommon = group.diagnosticCommonFields;
 
-    for (final p in group.variedParams.entries) {
-      tokens.add(_MetadataToken(
-        label: '${p.key}: ${_formatPreviewValues(p.value)}',
-        accent: AppColors.cyberCyan,
-      ));
-    }
-    for (final f in group.commonFields.entries) {
-      final val = _compactMode ? LogCompactor.shortenDisplayValue(f.value) : f.value;
-      tokens.add(_MetadataToken(
-        label: '${f.key}=$val',
-        accent: AppColors.textSecondary,
-      ));
-    }
-    for (final f in group.variedFields.entries) {
-      tokens.add(_MetadataToken(
-        label: '${f.key}: ${_formatPreviewValues(f.value)}',
-        accent: AppColors.skyBlue,
-      ));
-    }
-
-    if (_compactMode) {
-      return Wrap(
-        spacing: 8,
-        runSpacing: 2,
-        children: tokens.map((t) {
-          return _buildHighlightedText(
-            t.label,
-            TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 9,
-              color: t.accent,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (buckets.isNotEmpty)
+          if (_compactMode)
+            _buildCompactBucketSummary(buckets)
+          else
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+              decoration: BoxDecoration(
+                color: AppColors.voidBlack.withOpacity(0.65),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (int i = 0; i < buckets.length && i < 3; i++)
+                    _buildValueBucketRow(
+                      buckets[i],
+                      isLast: i == buckets.length - 1 || i == 2,
+                      showBar: false,
+                      showConn: false,
+                    ),
+                  if (buckets.length > 3)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        '+ ещё ${buckets.length - 3} знач. · нажмите для таблицы',
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 9,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          );
-        }).toList(),
-      );
-    }
-
-    return Wrap(
-      spacing: 5,
-      runSpacing: 4,
-      children: tokens.map((t) {
-        final isHighlighted = t.accent != AppColors.textSecondary;
-        return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(
-              color: isHighlighted ? t.accent.withOpacity(0.45) : AppColors.border,
-            ),
+        if (diagCommon.isNotEmpty) ...[
+          if (buckets.isNotEmpty) SizedBox(height: _compactMode ? 2 : 4),
+          Wrap(
+            spacing: 5,
+            runSpacing: 3,
+            children: diagCommon.entries.map((f) {
+              final val = LogCompactor.shortenDisplayValue(f.value);
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: _buildHighlightedText(
+                  '${f.key}=$val',
+                  const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 9,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              );
+            }).toList(),
           ),
-          child: _buildHighlightedText(
-            t.label,
-            TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 9.5,
-              color: t.accent,
-            ),
-          ),
-        );
-      }).toList(),
+        ],
+      ],
     );
   }
 
-  String _formatPreviewValues(Map<String, int> counts) {
-    final q = _searchQuery.trim().toLowerCase();
-    final formatted = LogCompactor.formatValueCounts(counts);
-    final ordered = q.isEmpty
-        ? formatted
-        : [
-            ...formatted.where((s) => s.toLowerCase().contains(q)),
-            ...formatted.where((s) => !s.toLowerCase().contains(q)),
-          ];
+  Widget _buildCompactBucketSummary(List<LogValueBucket> buckets) {
+    final top = buckets.first;
+    final topVal = LogCompactor.shortenDisplayValue(top.value);
+    final sec = top.secondaryValues.isNotEmpty
+        ? ' → ${LogCompactor.shortenDisplayValue(top.secondaryValues.first)}'
+        : '';
+    final extraCount = buckets.length > 1 ? '  (+${buckets.length - 1} др.)' : '';
+    return Row(
+      children: [
+        Expanded(
+          child: _buildHighlightedText(
+            '↳ $topVal$sec$extraCount',
+            const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              color: AppColors.cyberCyan,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (top.count > 1) ...[
+          const SizedBox(width: 6),
+          Text(
+            '×${top.count}',
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9,
+              fontWeight: FontWeight.bold,
+              color: AppColors.neonEmerald,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
 
-    const maxPreview = 5;
-    final shortened = ordered
-        .take(maxPreview)
-        .map((v) => _compactMode ? LogCompactor.shortenDisplayValue(v) : v)
-        .toList();
-    if (ordered.length > maxPreview) {
-      shortened.add('+${ordered.length - maxPreview}');
-    }
-    return shortened.join(', ');
+  Widget _buildValueBucketRow(
+    LogValueBucket bucket, {
+    required bool isLast,
+    bool showBar = true,
+    bool showConn = true,
+  }) {
+    final displayVal = LogCompactor.shortenDisplayValue(bucket.value);
+    final secText = bucket.secondaryValues.isNotEmpty
+        ? '→ ${bucket.secondaryValues.join(', ')}'
+        : null;
+    final lat = bucket.elapsedStats;
+    final latColor = _latencyColor(lat?.maxMs);
+
+    return Container(
+      margin: EdgeInsets.only(bottom: isLast ? 0 : 3),
+      child: Stack(
+        children: [
+          if (showBar)
+            Positioned.fill(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FractionallySizedBox(
+                  widthFactor: bucket.share.clamp(0.03, 1.0),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: AppColors.cyberCyan.withOpacity(0.08),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: showBar ? 5 : 0,
+              vertical: showBar ? 3 : 1.5,
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildHighlightedText(
+                        displayVal,
+                        const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 9.5,
+                          color: AppColors.textPrimary,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (secText != null)
+                        _buildHighlightedText(
+                          secText,
+                          const TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 8.5,
+                            color: AppColors.skyBlue,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 36,
+                  child: Text(
+                    '×${bucket.count}',
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.bold,
+                      color: AppColors.neonEmerald,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 74,
+                  child: Text(
+                    lat?.rangeLabel ?? '—',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9,
+                      color: latColor,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                if (showConn && bucket.connIds.length == 1) ...[
+                  const SizedBox(width: 6),
+                  _buildConnPill(bucket.connIds.first),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildExpandedSection(LogGroup group) {
     if (group.count == 1) {
-      final entry = group.newest;
-      final pretty = const JsonEncoder.withIndent('  ').convert(entry.toJson());
-      return Container(
-        width: double.infinity,
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-          color: AppColors.voidBlack,
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(color: AppColors.borderSubtle),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'STRUCTURED JSON • ${entry.category.label}',
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.cyberCyan,
+      return _buildSingleExpandedSection(group.newest);
+    }
+
+    final hasBuckets = group.valueBuckets.isNotEmpty;
+    final defaultTab = hasBuckets ? 0 : 1;
+    var activeTab = _expandedTabByGroup[group.groupKey] ?? defaultTab;
+    if (!hasBuckets && activeTab == 0) activeTab = 1;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: AppColors.voidBlack,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: AppColors.borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      if (hasBuckets) ...[
+                        _buildSegmentTab(
+                          label: 'СВОДКА (${group.valueBuckets.length})',
+                          selected: activeTab == 0,
+                          color: AppColors.cyberCyan,
+                          onTap: () => setState(() {
+                            _expandedTabByGroup[group.groupKey] = 0;
+                          }),
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                      _buildSegmentTab(
+                        label: 'СОБЫТИЯ (${group.count})',
+                        selected: activeTab == 1,
+                        color: AppColors.neonEmerald,
+                        onTap: () => setState(() {
+                          _expandedTabByGroup[group.groupKey] = 1;
+                        }),
+                      ),
+                      const SizedBox(width: 5),
+                      _buildSegmentTab(
+                        label: 'RAW',
+                        selected: activeTab == 2,
+                        color: AppColors.skyBlue,
+                        onTap: () => setState(() {
+                          _expandedTabByGroup[group.groupKey] = 2;
+                        }),
+                      ),
+                    ],
                   ),
                 ),
-                _buildCopySmallButton(
-                  label: 'JSON',
-                  textToCopy: pretty,
-                  snackMessage: 'JSON запись скопирована',
+              ),
+              const SizedBox(width: 6),
+              _buildCopySmallButton(
+                label: 'PLAIN',
+                textToCopy: LogCompactor.formatPlainExport(group.entries),
+                snackMessage: 'Скопировано ${group.count} записей группы (Plain)',
+              ),
+              const SizedBox(width: 8),
+              _buildCopySmallButton(
+                label: 'КОМПАКТ',
+                textToCopy: LogCompactor.formatCompactExport(group.entries),
+                snackMessage: 'Скопирована компактная сводка группы',
+              ),
+            ],
+          ),
+          if (group.elapsedStats != null) ...[
+            const SizedBox(height: 6),
+            _buildElapsedSummaryBar(group.elapsedStats!),
+          ],
+          const Divider(height: 12, color: AppColors.border),
+          if (activeTab == 0 && hasBuckets)
+            _buildBucketsTable(group)
+          else if (activeTab == 1)
+            _buildOccurrencesTable(group)
+          else
+            _buildRawGroupLines(group),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSingleExpandedSection(LogEntry entry) {
+    final pretty = const JsonEncoder.withIndent('  ').convert(entry.toJson());
+    final showJson = _expandedTabByGroup['single_${entry.id}'] == 1;
+    final connId = entry.fields['conn']?.toString();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: AppColors.voidBlack,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: AppColors.borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              _buildSegmentTab(
+                label: 'ПОЛЯ',
+                selected: !showJson,
+                color: AppColors.cyberCyan,
+                onTap: () => setState(() {
+                  _expandedTabByGroup['single_${entry.id}'] = 0;
+                }),
+              ),
+              const SizedBox(width: 5),
+              _buildSegmentTab(
+                label: 'JSON',
+                selected: showJson,
+                color: AppColors.skyBlue,
+                onTap: () => setState(() {
+                  _expandedTabByGroup['single_${entry.id}'] = 1;
+                }),
+              ),
+              const Spacer(),
+              if (connId != null && connId.isNotEmpty) ...[
+                InkWell(
+                  onTap: () => _showConnectionTraceSheet(connId),
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: AppColors.skyBlue.withOpacity(0.14),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: AppColors.skyBlue.withOpacity(0.45)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.timeline_rounded, size: 11, color: AppColors.skyBlue),
+                        SizedBox(width: 4),
+                        Text(
+                          'ТРАССА',
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 9,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.skyBlue,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
+                const SizedBox(width: 8),
               ],
-            ),
-            const SizedBox(height: 5),
+              _buildCopySmallButton(
+                label: 'JSON',
+                textToCopy: pretty,
+                snackMessage: 'JSON запись скопирована',
+              ),
+            ],
+          ),
+          const Divider(height: 12, color: AppColors.border),
+          if (!showJson) ...[
+            _buildAlignedKeyValueRow('время', entry.formattedTime),
+            _buildAlignedKeyValueRow('источник', '${entry.category.label} / ${entry.tag}'),
+            for (final f in entry.fields.entries)
+              _buildAlignedKeyValueRow(
+                f.key,
+                f.value.toString(),
+                onTap: f.key == 'conn'
+                    ? () => _showConnectionTraceSheet(f.value.toString())
+                    : null,
+              ),
+          ] else
             SelectableText(
               pretty,
               style: const TextStyle(
@@ -1351,122 +1695,676 @@ class _LogsScreenState extends State<LogsScreen> {
                 height: 1.35,
               ),
             ),
-          ],
-        ),
-      );
-    }
-
-    final showAll = _expandedFullGroupKeys.contains(group.groupKey);
-    const previewCap = 40;
-    final visibleEntries =
-        showAll || group.entries.length <= previewCap
-            ? group.entries
-            : group.entries.sublist(0, previewCap);
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: AppColors.voidBlack,
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: AppColors.borderSubtle),
+        ],
       ),
-      child: Column(
+    );
+  }
+
+  Widget _buildAlignedKeyValueRow(String key, String value, {VoidCallback? onTap}) {
+    final valWidget = Text(
+      value,
+      style: TextStyle(
+        fontFamily: 'monospace',
+        fontSize: 9.5,
+        color: onTap != null ? AppColors.skyBlue : AppColors.textPrimary,
+        decoration: onTap != null ? TextDecoration.underline : null,
+        decorationColor: AppColors.skyBlue,
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          SizedBox(
+            width: 84,
+            child: Text(
+              key,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 9.5,
+                color: AppColors.textMuted,
+              ),
+            ),
+          ),
+          Expanded(
+            child: onTap != null
+                ? InkWell(onTap: onTap, child: valWidget)
+                : SelectableText(
+                    value,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9.5,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildElapsedSummaryBar(ElapsedStats stats) {
+    return Row(
+      children: [
+        const Text(
+          'ЗАДЕРЖКА:',
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 9,
+            color: AppColors.textMuted,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          'min ${ElapsedStats.formatMs(stats.minMs)}  ·  p50 ${ElapsedStats.formatMs(stats.p50Ms)}  ·  max ${ElapsedStats.formatMs(stats.maxMs)}',
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 9,
+            color: _latencyColor(stats.maxMs),
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBucketsTable(LogGroup group) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(bottom: 4),
+          child: Row(
             children: [
-              Text(
-                'ВХОЖДЕНИЙ В ГРУППУ: ${group.count}',
+              Expanded(
+                child: Text(
+                  'ЗНАЧЕНИЕ',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 8.5,
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 36,
+                child: Text(
+                  'ШТ',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 8.5,
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 74,
+                child: Text(
+                  'ЗАДЕРЖКА',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 8.5,
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        for (int i = 0; i < group.valueBuckets.length; i++)
+          _buildValueBucketRow(
+            group.valueBuckets[i],
+            isLast: i == group.valueBuckets.length - 1,
+            showBar: true,
+            showConn: true,
+          ),
+      ],
+    );
+  }
+
+  Widget _buildOccurrencesTable(LogGroup group) {
+    final showAll = _expandedFullGroupKeys.contains(group.groupKey);
+    const previewCap = 40;
+    final visible = showAll || group.occurrences.length <= previewCap
+        ? group.occurrences
+        : group.occurrences.sublist(0, previewCap);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(bottom: 4),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 76,
+                child: Text(
+                  'ВРЕМЯ',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 8.5,
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 48,
+                child: Text(
+                  'МС',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 8.5,
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'ДЕТАЛИ',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 8.5,
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        for (final occ in visible)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 3),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                SizedBox(
+                  width: 76,
+                  child: Text(
+                    occ.entry.formattedTime,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9,
+                      color: AppColors.textMuted,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 48,
+                  child: Text(
+                    occ.elapsedLabel ?? '—',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9,
+                      color: _latencyColor(occ.elapsedMs),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _buildHighlightedText(
+                    occ.summaryText,
+                    const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 9.5,
+                      color: AppColors.textSecondary,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (occ.connId != null) ...[
+                  const SizedBox(width: 6),
+                  _buildConnPill(occ.connId!),
+                ],
+              ],
+            ),
+          ),
+        if (!showAll && group.occurrences.length > previewCap)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: InkWell(
+              onTap: () {
+                setState(() {
+                  _expandedFullGroupKeys.add(group.groupKey);
+                });
+              },
+              child: Text(
+                'ПОКАЗАТЬ ВСЕ ${group.occurrences.length} ЗАПИСЕЙ',
                 style: const TextStyle(
                   fontFamily: 'monospace',
                   fontSize: 9.5,
                   fontWeight: FontWeight.bold,
-                  color: AppColors.neonEmerald,
+                  color: AppColors.cyberCyan,
                 ),
               ),
-              Row(
-                children: [
-                  _buildCopySmallButton(
-                    label: 'PLAIN',
-                    textToCopy: LogCompactor.formatPlainExport(group.entries),
-                    snackMessage: 'Скопировано ${group.count} записей группы (Plain)',
-                  ),
-                  const SizedBox(width: 10),
-                  _buildCopySmallButton(
-                    label: 'КОМПАКТ',
-                    textToCopy: LogCompactor.formatCompactExport(group.entries),
-                    snackMessage: 'Скопирована компактная сводка группы',
-                  ),
-                ],
-              ),
-            ],
+            ),
           ),
-          if (group.variedParams.isNotEmpty || group.variedFields.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            for (final p in group.variedParams.entries)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: SelectableText(
-                  '${p.key}: ${LogCompactor.formatValueCounts(p.value, collapseContiguousInts: false).join(', ')}',
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 9.5,
-                    color: AppColors.cyberCyan,
-                  ),
-                ),
+      ],
+    );
+  }
+
+  Widget _buildRawGroupLines(LogGroup group) {
+    final showAll = _expandedFullGroupKeys.contains(group.groupKey);
+    const previewCap = 40;
+    final visibleEntries = showAll || group.entries.length <= previewCap
+        ? group.entries
+        : group.entries.sublist(0, previewCap);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final item in visibleEntries)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 3),
+            child: SelectableText(
+              item.toFormattedLine(),
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 9.5,
+                color: AppColors.textSecondary,
+                height: 1.3,
               ),
-            for (final f in group.variedFields.entries)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: SelectableText(
-                  '${f.key}: ${LogCompactor.formatValueCounts(f.value, collapseContiguousInts: false).join(', ')}',
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 9.5,
-                    color: AppColors.skyBlue,
-                  ),
-                ),
-              ),
-          ],
-          const Divider(height: 12, color: AppColors.border),
-          for (final item in visibleEntries)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 3),
-              child: SelectableText(
-                item.toFormattedLine(),
+            ),
+          ),
+        if (!showAll && group.entries.length > previewCap)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: InkWell(
+              onTap: () {
+                setState(() {
+                  _expandedFullGroupKeys.add(group.groupKey);
+                });
+              },
+              child: Text(
+                'ПОКАЗАТЬ ВСЕ ${group.entries.length} ЗАПИСЕЙ',
                 style: const TextStyle(
                   fontFamily: 'monospace',
                   fontSize: 9.5,
-                  color: AppColors.textSecondary,
-                  height: 1.3,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.cyberCyan,
                 ),
               ),
             ),
-          if (!showAll && group.entries.length > previewCap)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: InkWell(
-                onTap: () {
-                  setState(() {
-                    _expandedFullGroupKeys.add(group.groupKey);
-                  });
-                },
-                child: Text(
-                  'ПОКАЗАТЬ ВСЕ ${group.entries.length} ЗАПИСЕЙ',
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.cyberCyan,
-                  ),
-                ),
-              ),
-            ),
-        ],
+          ),
+      ],
+    );
+  }
+
+  Widget _buildSegmentTab({
+    required String label,
+    required bool selected,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+        decoration: BoxDecoration(
+          color: selected ? color.withOpacity(0.18) : Colors.transparent,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color: selected ? color.withOpacity(0.65) : AppColors.border,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 9,
+            fontWeight: FontWeight.bold,
+            color: selected ? color : AppColors.textMuted,
+          ),
+        ),
       ),
     );
+  }
+
+  Widget _buildLatencyPill(ElapsedStats stats) {
+    final color = _latencyColor(stats.maxMs);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(3),
+        border: Border.all(color: color.withOpacity(0.35), width: 0.8),
+      ),
+      child: Text(
+        stats.rangeLabel,
+        style: TextStyle(
+          fontFamily: 'monospace',
+          fontSize: 8.5,
+          fontWeight: FontWeight.bold,
+          color: color,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildConnPill(String connId) {
+    return InkWell(
+      onTap: () => _showConnectionTraceSheet(connId),
+      borderRadius: BorderRadius.circular(3),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+        decoration: BoxDecoration(
+          color: AppColors.skyBlue.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(3),
+          border: Border.all(color: AppColors.skyBlue.withOpacity(0.4), width: 0.8),
+        ),
+        child: Text(
+          '#${_shortConn(connId)}',
+          style: const TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 8.5,
+            fontWeight: FontWeight.bold,
+            color: AppColors.skyBlue,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _shortConn(String connId) {
+    if (connId.length <= 6) return connId;
+    return connId.substring(connId.length - 5);
+  }
+
+  Color _latencyColor(double? ms) {
+    if (ms == null) return AppColors.textMuted;
+    if (ms >= 2000) return AppColors.error;
+    if (ms >= 500) return AppColors.warning;
+    if (ms >= 100) return AppColors.cyberCyan;
+    return AppColors.textSecondary;
+  }
+
+  void _showConnectionTraceSheet(String connId) {
+    final combined = [..._logs, ..._pausedLogs];
+    final traced = LogCompactor.traceByConnection(combined, connId);
+    final elapsedStats = ElapsedStats.fromEntries(traced);
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.voidDark,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
+        side: BorderSide(color: AppColors.borderSubtle),
+      ),
+      builder: (sheetCtx) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.62,
+          minChildSize: 0.35,
+          maxChildSize: 0.92,
+          builder: (_, scrollCtrl) {
+            return Column(
+              children: [
+                Container(
+                  margin: const EdgeInsets.only(top: 8, bottom: 6),
+                  width: 36,
+                  height: 3.5,
+                  decoration: BoxDecoration(
+                    color: AppColors.borderSubtle,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.timeline_rounded, color: AppColors.skyBlue, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'СОЕДИНЕНИЕ #$connId',
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.textPrimary,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            Text(
+                              traced.isEmpty
+                                  ? 'События не найдены'
+                                  : '${traced.length} шагов • ${traced.first.shortTime}–${traced.last.shortTime}'
+                                      '${elapsedStats != null ? ' • max ${ElapsedStats.formatMs(elapsedStats.maxMs)}' : ''}',
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 9.5,
+                                color: AppColors.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          Navigator.of(sheetCtx).pop();
+                          _updateFilter(() {
+                            _connFilter = connId;
+                            _expandedKeys.clear();
+                          });
+                        },
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          minimumSize: Size.zero,
+                        ),
+                        child: const Text(
+                          'В ЛЕНТУ',
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.neonEmerald,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      _buildCopySmallButton(
+                        label: 'КОПИЯ',
+                        textToCopy: LogCompactor.formatPlainExport(traced),
+                        snackMessage: 'Цепочка #$connId скопирована (${traced.length} шагов)',
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: AppColors.border),
+                Expanded(
+                  child: traced.isEmpty
+                      ? const Center(
+                          child: Text(
+                            'Нет записей для этого conn ID',
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 11,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          controller: scrollCtrl,
+                          padding: const EdgeInsets.all(12),
+                          itemCount: traced.length,
+                          itemBuilder: (_, idx) {
+                            final step = traced[idx];
+                            final isLast = idx == traced.length - 1;
+                            final stepColor = _levelColor(step.level);
+                            final comp = step.fields['component']?.toString() ?? step.tag;
+                            final elapsedStr = step.fields['elapsed']?.toString();
+                            final elapsedMs = ElapsedStats.parseDurationMs(elapsedStr);
+
+                            return IntrinsicHeight(
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  SizedBox(
+                                    width: 18,
+                                    child: Column(
+                                      children: [
+                                        const SizedBox(height: 5),
+                                        Container(
+                                          width: 7,
+                                          height: 7,
+                                          decoration: BoxDecoration(
+                                            color: stepColor,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                        if (!isLast)
+                                          Expanded(
+                                            child: Container(
+                                              width: 1.2,
+                                              color: AppColors.borderSubtle,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(bottom: 10),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: AppColors.surface,
+                                          borderRadius: BorderRadius.circular(5),
+                                          border: Border.all(
+                                            color: step.level == LogLevel.error
+                                                ? AppColors.error.withOpacity(0.55)
+                                                : AppColors.border,
+                                          ),
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Text(
+                                                  step.formattedTime,
+                                                  style: const TextStyle(
+                                                    fontFamily: 'monospace',
+                                                    fontSize: 9,
+                                                    color: AppColors.textMuted,
+                                                    fontFeatures: [FontFeature.tabularFigures()],
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  child: Text(
+                                                    comp,
+                                                    style: const TextStyle(
+                                                      fontFamily: 'monospace',
+                                                      fontSize: 9.5,
+                                                      fontWeight: FontWeight.bold,
+                                                      color: AppColors.skyBlue,
+                                                    ),
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                if (elapsedStr != null)
+                                                  Text(
+                                                    elapsedStr,
+                                                    style: TextStyle(
+                                                      fontFamily: 'monospace',
+                                                      fontSize: 9,
+                                                      fontWeight: FontWeight.bold,
+                                                      color: _latencyColor(elapsedMs),
+                                                      fontFeatures: const [
+                                                        FontFeature.tabularFigures(),
+                                                      ],
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 3),
+                                            SelectableText(
+                                              step.message,
+                                              style: TextStyle(
+                                                fontFamily: 'monospace',
+                                                fontSize: 10,
+                                                color: step.level == LogLevel.error
+                                                    ? AppColors.error
+                                                    : AppColors.textPrimary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildMessageText(String text, TextStyle baseStyle) {
+    final q = _searchQuery.trim();
+    if (q.isNotEmpty) {
+      return _buildHighlightedText(text, baseStyle);
+    }
+
+    final slotRegex = RegExp(r'\{[a-zA-Z0-9_#]+\}');
+    if (!slotRegex.hasMatch(text)) {
+      return Text(text, style: baseStyle);
+    }
+
+    final spans = <TextSpan>[];
+    var cursor = 0;
+    for (final m in slotRegex.allMatches(text)) {
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, m.start)));
+      }
+      spans.add(
+        TextSpan(
+          text: m.group(0),
+          style: baseStyle.copyWith(
+            color: AppColors.cyberCyan,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      );
+      cursor = m.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor)));
+    }
+    return RichText(text: TextSpan(style: baseStyle, children: spans));
   }
 
   Widget _buildCopySmallButton({
@@ -1525,16 +2423,21 @@ class _LogsScreenState extends State<LogsScreen> {
     );
   }
 
-  Widget _buildHighlightedText(String text, TextStyle baseStyle) {
+  Widget _buildHighlightedText(
+    String text,
+    TextStyle baseStyle, {
+    int? maxLines,
+    TextOverflow? overflow,
+  }) {
     final q = _searchQuery.trim();
     if (q.isEmpty) {
-      return Text(text, style: baseStyle);
+      return Text(text, style: baseStyle, maxLines: maxLines, overflow: overflow);
     }
 
     final lowerText = text.toLowerCase();
     final lowerQuery = q.toLowerCase();
     if (!lowerText.contains(lowerQuery)) {
-      return Text(text, style: baseStyle);
+      return Text(text, style: baseStyle, maxLines: maxLines, overflow: overflow);
     }
 
     final spans = <TextSpan>[];
@@ -1564,6 +2467,8 @@ class _LogsScreenState extends State<LogsScreen> {
     }
 
     return RichText(
+      maxLines: maxLines,
+      overflow: overflow ?? TextOverflow.clip,
       text: TextSpan(style: baseStyle, children: spans),
     );
   }
@@ -1608,13 +2513,6 @@ class _LogsScreenState extends State<LogsScreen> {
       ),
     );
   }
-}
-
-class _MetadataToken {
-  const _MetadataToken({required this.label, required this.accent});
-
-  final String label;
-  final Color accent;
 }
 
 class _MountedItemRef {
