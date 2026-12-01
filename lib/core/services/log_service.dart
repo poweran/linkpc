@@ -7,9 +7,13 @@ import '../models/log_entry.dart';
 class LogService {
   static const int maxEntries = 1500;
   static const int _maxFileBytes = 2 * 1024 * 1024;
+  static const int _fileFlushBatchSize = 48;
+  static const Duration _fileFlushDelay = Duration(milliseconds: 400);
 
   static final StreamController<LogEntry> _controller = StreamController<LogEntry>.broadcast();
   static final List<LogEntry> _entries = [];
+  static final List<LogEntry> _pendingFileEntries = [];
+  static Timer? _fileFlushTimer;
   static File? _localFile;
   static Future<void> _fileOpChain = Future.value();
   static int _writeCount = 0;
@@ -74,7 +78,7 @@ class LogService {
     if (Platform.isAndroid && androidChannel != null) {
       androidChannel.invokeMethod('writeLog', entry.toJson()).catchError((_) {});
     } else {
-      _enqueueFileWrite(entry.toJsonLine());
+      _enqueueFileWrite(entry);
     }
 
     return entry;
@@ -99,7 +103,7 @@ class LogService {
     if (Platform.isAndroid && androidChannel != null) {
       androidChannel.invokeMethod('writeLog', entry.toJson()).catchError((_) {});
     } else {
-      _enqueueFileWrite(entry.toJsonLine());
+      _enqueueFileWrite(entry);
     }
 
     return entry;
@@ -137,6 +141,9 @@ class LogService {
         return;
       } catch (_) {}
     } else {
+      _fileFlushTimer?.cancel();
+      _fileFlushTimer = null;
+      _pendingFileEntries.clear();
       final file = _localFile;
       if (file != null) {
         _fileOpChain = _fileOpChain.then((_) async {
@@ -166,19 +173,41 @@ class LogService {
     _controller.add(entry);
   }
 
-  static void _enqueueFileWrite(String jsonLine) {
+  static void _enqueueFileWrite(LogEntry entry) {
+    if (_localFile == null) return;
+    _pendingFileEntries.add(entry);
+    if (entry.level == LogLevel.error || _pendingFileEntries.length >= _fileFlushBatchSize) {
+      _fileFlushTimer?.cancel();
+      _fileFlushTimer = null;
+      _flushPendingFileWrites();
+      return;
+    }
+    _fileFlushTimer ??= Timer(_fileFlushDelay, () {
+      _fileFlushTimer = null;
+      _flushPendingFileWrites();
+    });
+  }
+
+  static void _flushPendingFileWrites() {
     final file = _localFile;
-    if (file == null) return;
+    if (file == null || _pendingFileEntries.isEmpty) return;
+
+    final batch = List<LogEntry>.from(_pendingFileEntries);
+    _pendingFileEntries.clear();
 
     _fileOpChain = _fileOpChain.then((_) async {
       try {
-        await file.writeAsString('$jsonLine\n', mode: FileMode.append, flush: false);
-        _writeCount++;
-        if (_writeCount % 200 == 0 && file.existsSync() && file.lengthSync() > _maxFileBytes) {
-          final lines = await file.readAsLines();
-          if (lines.length > maxEntries) {
-            final kept = lines.sublist(lines.length - (maxEntries ~/ 2));
-            await file.writeAsString('${kept.join('\n')}\n');
+        final payload = '${batch.map((e) => e.toJsonLine()).join('\n')}\n';
+        await file.writeAsString(payload, mode: FileMode.append, flush: false);
+        _writeCount += batch.length;
+        if (_writeCount >= 200) {
+          _writeCount = 0;
+          if (file.existsSync() && file.lengthSync() > _maxFileBytes) {
+            final lines = await file.readAsLines();
+            if (lines.length > maxEntries) {
+              final kept = lines.sublist(lines.length - (maxEntries ~/ 2));
+              await file.writeAsString('${kept.join('\n')}\n');
+            }
           }
         }
       } catch (_) {}

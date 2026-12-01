@@ -1,0 +1,89 @@
+import 'dart:convert';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:linkpc/core/constants/app_constants.dart';
+import 'package:linkpc/core/services/vpn_service.dart';
+
+void main() {
+  group('VpnService.prepareConfig network optimizations', () {
+    test('preserves DoH https for IP dns-remote and sets expanded DNS cache', () {
+      final raw = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'https', 'server': '1.1.1.1', 'path': '/dns-query'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '77.88.8.8'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'type': 'vless',
+            'transport': {'type': 'http', 'path': '/xhttp'},
+          },
+          {'tag': 'direct', 'type': 'direct'},
+        ],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeSmart),
+      ) as Map<String, dynamic>;
+
+      final dns = prepared['dns'] as Map<String, dynamic>;
+      expect(dns['disable_cache'], false);
+      expect(dns['cache_capacity'], 4096);
+      expect(dns['independent_cache'], true);
+
+      final servers = dns['servers'] as List<dynamic>;
+      final remote = servers.first as Map<String, dynamic>;
+      expect(remote['type'], 'https');
+      expect(remote['path'], '/dns-query');
+
+      final outbounds = prepared['outbounds'] as List<dynamic>;
+      final vless = outbounds.first as Map<String, dynamic>;
+      expect(vless['tcp_keep_alive'], '30s');
+      expect(vless['tcp_keep_alive_interval'], '15s');
+      expect(vless['connect_timeout'], '5s');
+      expect((vless['transport'] as Map<String, dynamic>)['idle_timeout'], '15s');
+      expect((vless['transport'] as Map<String, dynamic>)['ping_timeout'], '15s');
+    });
+
+    test('attaches domain_resolver to hostname DoH dns-remote and upgrades public UDP remote DNS to TCP', () {
+      final rawWithHostDoh = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'https', 'server': 'dns.google', 'path': '/dns-query'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '77.88.8.8'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [],
+        'route': {'rules': []},
+      });
+
+      final preparedHost = jsonDecode(
+        VpnService.prepareConfig(rawWithHostDoh, routingMode: AppConstants.routeModeSmart),
+      ) as Map<String, dynamic>;
+      final remoteHost = (preparedHost['dns']['servers'] as List).first as Map<String, dynamic>;
+      expect(remoteHost['type'], 'https');
+      expect(remoteHost['domain_resolver'], 'dns-direct');
+
+      final rawWithUdp = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'udp', 'server': '1.1.1.1'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [],
+        'route': {'rules': []},
+      });
+
+      final preparedUdp = jsonDecode(
+        VpnService.prepareConfig(rawWithUdp, routingMode: AppConstants.routeModeAll),
+      ) as Map<String, dynamic>;
+      final remoteUdp = (preparedUdp['dns']['servers'] as List).first as Map<String, dynamic>;
+      expect(remoteUdp['type'], 'tcp');
+    });
+  });
+}

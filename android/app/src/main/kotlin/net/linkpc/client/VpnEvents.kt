@@ -4,22 +4,30 @@ import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.EventChannel
 import org.json.JSONObject
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
-import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 object VpnEvents {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val fileExecutor = Executors.newSingleThreadExecutor()
+    private val fileExecutor = Executors.newSingleThreadScheduledExecutor()
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
 
     private val logLock = Any()
     private val logHistory = ArrayDeque<Map<String, Any>>(1500)
     private const val MAX_LOGS = 1500
+    private const val FILE_FLUSH_DELAY_MS = 400L
+    private const val FILE_FLUSH_BATCH_SIZE = 48
     private var logFile: File? = null
+
+    private val fileQueueLock = Any()
+    private val pendingFileEntries = ArrayList<Map<String, Any>>(FILE_FLUSH_BATCH_SIZE)
+    private var scheduledFileFlush: ScheduledFuture<*>? = null
 
     @Volatile
     private var isAppInForeground = true
@@ -77,6 +85,7 @@ object VpnEvents {
             }
             mainHandler.removeCallbacks(flushLogsRunnable)
             isFlushScheduled = false
+            flushDiskNow()
         } else {
             if (lastTotalUp > 0 || lastTotalDown > 0) {
                 lastTrafficDispatchTime = 0L
@@ -124,14 +133,41 @@ object VpnEvents {
         }
     }
 
-    private val isoUtcFormat = object : ThreadLocal<SimpleDateFormat>() {
-        override fun initialValue(): SimpleDateFormat {
-            return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
+    private val utcCalendar = object : ThreadLocal<GregorianCalendar>() {
+        override fun initialValue(): GregorianCalendar {
+            return GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.US)
         }
     }
     private var writeCounter = 0
+
+    private fun fastUtcIsoNow(): String {
+        val cal = utcCalendar.get() ?: GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.US)
+        cal.timeInMillis = System.currentTimeMillis()
+        val year = cal.get(Calendar.YEAR)
+        val month = cal.get(Calendar.MONTH) + 1
+        val day = cal.get(Calendar.DAY_OF_MONTH)
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val second = cal.get(Calendar.SECOND)
+        val millis = cal.get(Calendar.MILLISECOND)
+
+        val sb = StringBuilder(24)
+        sb.append(year).append('-')
+        if (month < 10) sb.append('0')
+        sb.append(month).append('-')
+        if (day < 10) sb.append('0')
+        sb.append(day).append('T')
+        if (hour < 10) sb.append('0')
+        sb.append(hour).append(':')
+        if (minute < 10) sb.append('0')
+        sb.append(minute).append(':')
+        if (second < 10) sb.append('0')
+        sb.append(second).append('.')
+        if (millis < 100) sb.append('0')
+        if (millis < 10) sb.append('0')
+        sb.append(millis).append('Z')
+        return sb.toString()
+    }
 
     fun log(
         tag: String,
@@ -175,7 +211,7 @@ object VpnEvents {
 
         val normalizedLevel = normalizeLevel(explicitLevel, tag, cleanMsg, hasExplicitPrefix = sbMatch != null)
         val category = inferCategory(normalizedTag, cleanMsg, cleanFields["component"]?.toString())
-        val ts = isoUtcFormat.get()?.format(Date()) ?: ""
+        val ts = fastUtcIsoNow()
 
         val entry = linkedMapOf<String, Any>(
             "ts" to ts,
@@ -194,7 +230,7 @@ object VpnEvents {
 
     fun appendExternalLog(rawEntry: Map<*, *>) {
         val ts = (rawEntry["ts"] as? String)?.takeIf { it.isNotBlank() }
-            ?: (isoUtcFormat.get()?.format(Date()) ?: "")
+            ?: fastUtcIsoNow()
         val tag = (rawEntry["tag"] as? String)?.trim()?.ifEmpty { "App" } ?: "App"
         val msg = (rawEntry["msg"] as? String)?.replace(ansiRegex, "")?.trim() ?: ""
         if (msg.isEmpty()) return
@@ -235,19 +271,25 @@ object VpnEvents {
             }
         }
 
-        val targetFile = logFile
-        if (targetFile != null) {
-            val jsonLine = toJsonString(entry)
-            fileExecutor.execute {
-                try {
-                    FileWriter(targetFile, true).use { writer ->
-                        writer.append(jsonLine).append("\n")
-                    }
-                    writeCounter++
-                    if (writeCounter % 200 == 0 && targetFile.length() > 2 * 1024 * 1024) {
-                        pruneLogFile(targetFile)
-                    }
-                } catch (_: Exception) {}
+        if (logFile != null) {
+            val isError = entry["level"] == "error"
+            var shouldFlushNow = false
+            synchronized(fileQueueLock) {
+                pendingFileEntries.add(entry)
+                if (isError || pendingFileEntries.size >= FILE_FLUSH_BATCH_SIZE) {
+                    shouldFlushNow = true
+                    scheduledFileFlush?.cancel(false)
+                    scheduledFileFlush = null
+                } else if (scheduledFileFlush == null) {
+                    scheduledFileFlush = fileExecutor.schedule(
+                        { flushPendingFileEntries() },
+                        FILE_FLUSH_DELAY_MS,
+                        TimeUnit.MILLISECONDS
+                    )
+                }
+            }
+            if (shouldFlushNow) {
+                fileExecutor.execute { flushPendingFileEntries() }
             }
         }
 
@@ -262,19 +304,55 @@ object VpnEvents {
         }
     }
 
+    fun flushDiskNow() {
+        synchronized(fileQueueLock) {
+            scheduledFileFlush?.cancel(false)
+            scheduledFileFlush = null
+            if (pendingFileEntries.isEmpty()) return
+        }
+        fileExecutor.execute { flushPendingFileEntries() }
+    }
+
+    private fun flushPendingFileEntries() {
+        val batch = synchronized(fileQueueLock) {
+            scheduledFileFlush = null
+            if (pendingFileEntries.isEmpty()) return
+            val copy = ArrayList(pendingFileEntries)
+            pendingFileEntries.clear()
+            copy
+        }
+        val targetFile = logFile ?: return
+        try {
+            BufferedWriter(FileWriter(targetFile, true)).use { writer ->
+                for (item in batch) {
+                    writer.write(toJsonString(item))
+                    writer.newLine()
+                }
+            }
+            writeCounter += batch.size
+            if (writeCounter >= 200) {
+                writeCounter = 0
+                if (targetFile.length() > 2 * 1024 * 1024) {
+                    pruneLogFile(targetFile)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun logToAndroidLogcat(
         level: String,
         tag: String,
         msg: String,
         fields: Map<String, Any>
     ) {
+        // Only forward warnings and errors to Android logcat; all entries remain
+        // available in memory, EventSink, and linkpc.log for full in-app viewing.
+        if (level != "error" && level != "warn") return
         val suffix = if (fields.isEmpty()) "" else " | " + fields.entries.joinToString(", ") { "${it.key}=${it.value}" }
         val line = "[$tag] $msg$suffix"
         when (level) {
             "error" -> android.util.Log.e("linkpc", line)
             "warn" -> android.util.Log.w("linkpc", line)
-            "debug" -> android.util.Log.d("linkpc", line)
-            else -> android.util.Log.i("linkpc", line)
         }
     }
 
@@ -393,7 +471,7 @@ object VpnEvents {
 
         val match = legacyLineRegex.matchEntire(line)
         val ts = match?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-            ?: (isoUtcFormat.get()?.format(Date()) ?: "")
+            ?: fastUtcIsoNow()
         val tag = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "App"
         val msg = match?.groupValues?.getOrNull(3)?.takeIf { it.isNotBlank() } ?: line
         return linkedMapOf(
@@ -490,6 +568,11 @@ object VpnEvents {
     fun clear() {
         synchronized(logLock) {
             logHistory.clear()
+        }
+        synchronized(fileQueueLock) {
+            pendingFileEntries.clear()
+            scheduledFileFlush?.cancel(false)
+            scheduledFileFlush = null
         }
         val targetFile = logFile
         if (targetFile != null) {

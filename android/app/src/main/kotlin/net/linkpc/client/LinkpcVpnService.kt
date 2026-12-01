@@ -365,6 +365,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         VpnEvents.sendStatus("disconnected")
         VpnEvents.log("Service", "Шлюз linkpc полностью остановлен")
+        VpnEvents.flushDiskNow()
         stopSelf()
     }
 
@@ -484,6 +485,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
 
         if (options.autoRoute) {
+            var hasDns = false
             try {
                 val dnsIt = options.dnsServerAddress
                 while (dnsIt != null && dnsIt.hasNext()) {
@@ -491,23 +493,20 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     if (!dns.isNullOrBlank()) {
                         builder.addDnsServer(dns)
                         VpnEvents.log("TUN", "Добавлен DNS сервер: $dns")
+                        hasDns = true
                     }
                 }
             } catch (e: Exception) {
                 VpnEvents.log("TUN", "Ошибка настройки DNS: ${e.message}")
             }
 
-            // Always add virtual gateway DNS
-            try {
-                builder.addDnsServer("172.19.0.2")
-            } catch (_: Exception) {}
-
-            // Also configure well-known DNS servers (all intercepted by hijack-dns)
-            try {
-                builder.addDnsServer("1.1.1.1")
-                builder.addDnsServer("8.8.8.8")
-                builder.addDnsServer("77.88.8.8")
-            } catch (_: Exception) {}
+            // Use a single virtual gateway DNS if none were provided (all DNS is intercepted by hijack-dns).
+            if (!hasDns) {
+                try {
+                    builder.addDnsServer("172.19.0.2")
+                    VpnEvents.log("TUN", "Добавлен DNS сервер: 172.19.0.2")
+                } catch (_: Exception) {}
+            }
 
             val addedRoutes = HashSet<String>()
             var hasR4 = false

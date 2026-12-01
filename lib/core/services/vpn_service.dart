@@ -302,9 +302,44 @@ class VpnService {
     "steam", "valvesoftware", "lesta", "aifory",
   ];
 
-  static const List<String> _yandexMusicAndroidPackages = [
+  static const List<String> _smartDirectAndroidPackages = [
     "ru.yandex.music",
+    "ru.yandex.taxi",
+    "ru.yandex.searchplugin",
+    "ru.yandex.yandexmaps",
+    "ru.kinopoisk",
+    "ru.sberbankmobile",
+    "com.idamob.tinkoff.android",
+    "ru.vtb24.mobilebanking.android",
+    "ru.alfabank.mobile.android",
+    "ru.gosuslugi.pos",
+    "ru.rostel",
+    "com.vkontakte.android",
+    "ru.ok.android",
+    "ru.ozon.app.android",
+    "com.wildberries.ru",
+    "com.avito.android",
+    "ru.rutube.app",
+    "ru.mail.mailapp",
   ];
+
+  static const Set<String> _tcpCapableResolvers = {
+    '1.1.1.1',
+    '1.0.0.1',
+    '8.8.8.8',
+    '8.8.4.4',
+    '9.9.9.9',
+  };
+
+  static const Set<String> _dialerTunedOutboundTypes = {
+    'vless',
+    'direct',
+    'trojan',
+    'vmess',
+    'shadowsocks',
+    'http',
+    'socks',
+  };
 
   static const List<String> _yandexMusicDesktopProcessNames = [
     "Яндекс Музыка",
@@ -366,19 +401,22 @@ class VpnService {
           "stack": "gvisor",
           "endpoint_independent_nat": true,
         };
-        // Bypass Russian streaming apps on Android directly at TUN level
+        // Bypass Russian apps on Android directly at TUN level (skips gvisor overhead)
         if (Platform.isAndroid && routingMode == AppConstants.routeModeSmart) {
-          tunInbound["exclude_package"] = _yandexMusicAndroidPackages;
+          tunInbound["exclude_package"] = _smartDirectAndroidPackages;
         }
         inbounds.add(tunInbound);
       }
 
       map['inbounds'] = inbounds;
 
-      // Ensure DNS servers do not have invalid detour: direct (causes fatal error in sing-box)
-      // and replace type: local with robust udp DNS (77.88.8.8) on mobile
+      // Ensure DNS servers do not have invalid detour: direct (causes fatal error in sing-box),
+      // keep DoH (https) or reliable TCP DNS for remote queries instead of slow UDP-over-stream,
+      // and enable expanded DNS cache.
       final dns = (map['dns'] as Map<String, dynamic>?) ?? {};
       dns['strategy'] = 'ipv4_only';
+      dns['disable_cache'] = false;
+      dns['cache_capacity'] ??= 4096;
       dns['independent_cache'] = true;
       final dnsServers = (dns['servers'] as List<dynamic>?) ?? [];
       String? directDnsTag;
@@ -391,10 +429,6 @@ class VpnService {
             srv['type'] = 'udp';
             srv['server'] = '77.88.8.8';
           }
-          if (srv['tag'] == 'dns-remote' && srv['type'] == 'https') {
-            srv['type'] = 'udp';
-            srv.remove('path');
-          }
           final tag = srv['tag']?.toString();
           final server = srv['server']?.toString();
           final address = srv['address']?.toString();
@@ -406,6 +440,24 @@ class VpnService {
                   server == '77.88.8.8' ||
                   address == '77.88.8.8')) {
             directDnsTag = tag;
+          }
+        }
+      }
+      for (final srv in dnsServers) {
+        if (srv is Map && srv['tag'] == 'dns-remote') {
+          final server = srv['server']?.toString() ?? '';
+          final isIp = InternetAddress.tryParse(server) != null;
+          if (srv['type'] == 'https') {
+            if (!isIp) {
+              if (directDnsTag != null) {
+                srv['domain_resolver'] ??= directDnsTag;
+              } else {
+                srv['type'] = 'tcp';
+                srv.remove('path');
+              }
+            }
+          } else if (srv['type'] == 'udp' && _tcpCapableResolvers.contains(server)) {
+            srv['type'] = 'tcp';
           }
         }
       }
@@ -503,18 +555,30 @@ class VpnService {
         });
       }
 
-      // Normalize outbounds transport path for sing-box httpupgrade
+      // Normalize outbounds transport path and apply fast mobile dialer/keepalive defaults
       final outbounds = (map['outbounds'] as List<dynamic>?) ?? [];
       for (final ob in outbounds) {
-        if (ob is Map && ob['transport'] is Map) {
-          final t = ob['transport'] as Map;
-          if (t['type'] == 'httpupgrade' && t['path'] == '/xhttp') {
-            t['path'] = '/xhttp-up';
+        if (ob is Map) {
+          final obType = ob['type']?.toString() ?? '';
+          if (_dialerTunedOutboundTypes.contains(obType)) {
+            ob['tcp_keep_alive'] ??= '30s';
+            ob['tcp_keep_alive_interval'] ??= '15s';
+            ob['connect_timeout'] ??= '5s';
+          }
+          if (ob['transport'] is Map) {
+            final t = ob['transport'] as Map;
+            if (t['type'] == 'httpupgrade' && t['path'] == '/xhttp') {
+              t['path'] = '/xhttp-up';
+            }
+            if (t['type'] == 'http') {
+              t['idle_timeout'] ??= '15s';
+              t['ping_timeout'] ??= '15s';
+            }
           }
         }
       }
 
-      // Smart Mode: Direct routing for Russian domains, services, banks, games, and Yandex Music app
+      // Smart Mode: Direct routing for Russian domains, services, banks, games, and RU Android apps
       if (routingMode == AppConstants.routeModeSmart) {
         if (Platform.isAndroid) {
           final hasPkgRule = rules.any((r) =>
@@ -524,7 +588,7 @@ class VpnService {
               (r['package_name'] as List).contains('ru.yandex.music'));
           if (!hasPkgRule) {
             rules.insert(directInsertIdx++, {
-              "package_name": _yandexMusicAndroidPackages,
+              "package_name": _smartDirectAndroidPackages,
               "outbound": "direct"
             });
           }
