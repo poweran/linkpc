@@ -6,6 +6,7 @@ import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/models/log_entry.dart';
 import '../../core/services/vpn_service.dart';
+import '../widgets/smooth_log_reveal.dart';
 
 class LogsScreen extends StatefulWidget {
   const LogsScreen({super.key});
@@ -15,14 +16,18 @@ class LogsScreen extends StatefulWidget {
 }
 
 class _LogsScreenState extends State<LogsScreen> {
+  static const int _maxLogs = 1500;
+  static const int _maxAnimatedBatch = 8;
+
   final List<LogEntry> _logs = [];
-  final List<LogEntry> _pendingLogs = [];
+  final List<LogEntry> _incomingBatch = [];
+  final List<LogEntry> _pausedLogs = [];
+  final Set<int> _newEntryIds = {};
   Timer? _batchFlushTimer;
   StreamSubscription<LogEntry>? _logSub;
-  final ScrollController _scrollController = ScrollController();
+  late final LogAutoScrollController _autoScrollController;
   final TextEditingController _searchController = TextEditingController();
 
-  bool _autoScroll = true;
   final Set<LogLevel> _selectedLevels = {};
   final Set<LogCategory> _selectedCategories = {};
   String _searchQuery = '';
@@ -32,6 +37,14 @@ class _LogsScreenState extends State<LogsScreen> {
   @override
   void initState() {
     super.initState();
+    _autoScrollController = LogAutoScrollController(
+      topThreshold: 12.0,
+      onStateChanged: () {
+        if (mounted) setState(() {});
+      },
+      onResumedAtTop: _flushPausedLogs,
+    );
+
     _logs.addAll(_buildHeaderEntries());
     _logs.addAll(VpnService.logHistory);
 
@@ -39,22 +52,69 @@ class _LogsScreenState extends State<LogsScreen> {
 
     _logSub = VpnService.logsStream.listen((entry) {
       if (!mounted) return;
-      _pendingLogs.add(entry);
-      _batchFlushTimer ??= Timer(const Duration(milliseconds: 150), () {
-        _batchFlushTimer = null;
-        if (!mounted || _pendingLogs.isEmpty) return;
-        setState(() {
-          _logs.addAll(_pendingLogs);
-          _pendingLogs.clear();
-          if (_logs.length > 1500) {
-            _logs.removeRange(0, _logs.length - 1500);
-          }
-        });
-        if (_autoScroll && _scrollController.hasClients) {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+      _incomingBatch.add(entry);
+      _batchFlushTimer ??= Timer(const Duration(milliseconds: 150), _flushIncomingBatch);
+    });
+  }
+
+  void _flushIncomingBatch() {
+    _batchFlushTimer = null;
+    if (!mounted || _incomingBatch.isEmpty) return;
+
+    final batch = List<LogEntry>.from(_incomingBatch);
+    _incomingBatch.clear();
+
+    if (_autoScrollController.autoScroll) {
+      setState(() {
+        _appendLogs(_logs, batch, animateMatches: true);
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _autoScrollController.autoScroll) {
+          _autoScrollController.scrollToTopSmoothly();
         }
       });
-    });
+    } else {
+      // Keep the viewport anchored while the user reads older entries below.
+      setState(() {
+        _pausedLogs.addAll(batch);
+        if (_pausedLogs.length > _maxLogs) {
+          _pausedLogs.removeRange(0, _pausedLogs.length - _maxLogs);
+        }
+      });
+    }
+  }
+
+  void _flushPausedLogs() {
+    if (_pausedLogs.isEmpty) return;
+    final atTop = _autoScrollController.scrollController.hasClients &&
+        _autoScrollController.scrollController.offset <= _autoScrollController.topThreshold;
+    _appendLogs(_logs, _pausedLogs, animateMatches: atTop);
+    _pausedLogs.clear();
+  }
+
+  void _appendLogs(
+    List<LogEntry> target,
+    List<LogEntry> additions, {
+    required bool animateMatches,
+  }) {
+    target.addAll(additions);
+    if (target.length > _maxLogs) {
+      target.removeRange(0, target.length - _maxLogs);
+    }
+
+    if (!animateMatches) return;
+
+    final matching = additions.where((entry) => entry.matches(
+      levels: _selectedLevels,
+      categories: _selectedCategories,
+      query: _searchQuery,
+    )).toList();
+
+    if (matching.isNotEmpty && matching.length <= _maxAnimatedBatch) {
+      for (final entry in matching) {
+        _newEntryIds.add(entry.id);
+      }
+    }
   }
 
   List<LogEntry> _buildHeaderEntries() {
@@ -74,38 +134,65 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   Future<void> _loadNativeData() async {
+    final prevCount = _logs.length;
     final nativeLogs = await VpnService.getNativeLogs();
     final path = await VpnService.getNativeLogFilePath();
     if (!mounted) return;
+
+    if (!_autoScrollController.autoScroll && prevCount > 1) {
+      setState(() {
+        _logFilePath = path;
+      });
+      return;
+    }
+
+    final loaded = nativeLogs.isNotEmpty
+        ? nativeLogs
+        : (VpnService.logHistory.isNotEmpty ? VpnService.logHistory : const <LogEntry>[]);
 
     setState(() {
       _logFilePath = path;
       _logs.clear();
       _logs.addAll(_buildHeaderEntries());
-      if (nativeLogs.isNotEmpty) {
-        _logs.addAll(nativeLogs);
-      } else if (VpnService.logHistory.isNotEmpty) {
-        _logs.addAll(VpnService.logHistory);
+      _logs.addAll(loaded);
+      if (_logs.length > _maxLogs) {
+        _logs.removeRange(0, _logs.length - _maxLogs);
+      }
+
+      if (prevCount > 1 && loaded.length > prevCount - 1) {
+        final addedCount = loaded.length - (prevCount - 1);
+        if (addedCount <= _maxAnimatedBatch) {
+          final newer = loaded.sublist(loaded.length - addedCount);
+          for (final entry in newer) {
+            _newEntryIds.add(entry.id);
+          }
+        }
       }
     });
 
-    if (_autoScroll) {
-      Future.delayed(const Duration(milliseconds: 150), () {
-        if (mounted && _scrollController.hasClients) {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    if (_autoScrollController.autoScroll) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _autoScrollController.autoScroll) {
+          _autoScrollController.scrollToTopSmoothly();
         }
       });
     }
   }
 
+  /// Filtered logs in reverse-chronological order (newest at top, oldest at bottom).
   List<LogEntry> get _filteredLogs {
-    return _logs.where((entry) {
-      return entry.matches(
+    final result = <LogEntry>[];
+    for (int i = _logs.length - 1; i >= 0; i--) {
+      final entry = _logs[i];
+      if (entry.matches(
         levels: _selectedLevels,
         categories: _selectedCategories,
         query: _searchQuery,
-      );
-    }).toList();
+      )) {
+        result.add(entry);
+      }
+    }
+    return result;
   }
 
   Map<LogLevel, int> get _levelCounts {
@@ -143,8 +230,15 @@ class _LogsScreenState extends State<LogsScreen> {
   bool get _hasActiveFilters =>
       _selectedLevels.isNotEmpty || _selectedCategories.isNotEmpty || _searchQuery.trim().isNotEmpty;
 
-  void _resetFilters() {
+  void _updateFilter(VoidCallback mutate) {
     setState(() {
+      _newEntryIds.clear();
+      mutate();
+    });
+  }
+
+  void _resetFilters() {
+    _updateFilter(() {
       _selectedLevels.clear();
       _selectedCategories.clear();
       _searchQuery = '';
@@ -153,17 +247,28 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   void _copyLogs({required bool asJson}) {
-    final filtered = _filteredLogs;
+    final allMatching = <LogEntry>[];
+    final combined = [..._logs, ..._pausedLogs];
+    for (int i = combined.length - 1; i >= 0; i--) {
+      final entry = combined[i];
+      if (entry.matches(
+        levels: _selectedLevels,
+        categories: _selectedCategories,
+        query: _searchQuery,
+      )) {
+        allMatching.add(entry);
+      }
+    }
     final textToCopy = asJson
-        ? filtered.map((e) => e.toJsonLine()).join('\n')
-        : filtered.map((e) => e.toFormattedLine()).join('\n');
+        ? allMatching.map((e) => e.toJsonLine()).join('\n')
+        : allMatching.map((e) => e.toFormattedLine()).join('\n');
     Clipboard.setData(ClipboardData(text: textToCopy));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           asJson
-              ? 'Скопировано ${filtered.length} записей (JSONL)'
-              : 'Скопировано ${filtered.length} записей лога',
+              ? 'Скопировано ${allMatching.length} записей (JSONL)'
+              : 'Скопировано ${allMatching.length} записей лога',
         ),
         backgroundColor: AppColors.cyberCyan,
       ),
@@ -173,9 +278,15 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _clearLogs() async {
     await VpnService.clearLogs();
     if (!mounted) return;
+    _batchFlushTimer?.cancel();
+    _batchFlushTimer = null;
     setState(() {
       _logs.clear();
+      _incomingBatch.clear();
+      _pausedLogs.clear();
+      _newEntryIds.clear();
       _expandedIds.clear();
+      _autoScrollController.autoScroll = true;
       _logs.addAll(VpnService.logHistory);
     });
   }
@@ -212,7 +323,7 @@ class _LogsScreenState extends State<LogsScreen> {
   void dispose() {
     _batchFlushTimer?.cancel();
     _logSub?.cancel();
-    _scrollController.dispose();
+    _autoScrollController.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -222,6 +333,10 @@ class _LogsScreenState extends State<LogsScreen> {
     final filtered = _filteredLogs;
     final levelCounts = _levelCounts;
     final categoryCounts = _categoryCounts;
+    final isAutoScroll = _autoScrollController.autoScroll;
+    final statusSuffix = isAutoScroll
+        ? ' • АВТОСКРОЛЛ'
+        : (_pausedLogs.isNotEmpty ? ' • ПАУЗА (+${_pausedLogs.length})' : ' • ПАУЗА');
 
     return Scaffold(
       backgroundColor: AppColors.voidBlack,
@@ -242,7 +357,8 @@ class _LogsScreenState extends State<LogsScreen> {
               ),
             ),
             Text(
-              '${filtered.length} / ${_logs.length} ЗАПИСЕЙ${_autoScroll ? " • АВТОСКРОЛЛ" : ""}',
+              '${filtered.length} / ${_logs.length} ЗАПИСЕЙ$statusSuffix',
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 color: AppColors.skyBlue,
                 fontSize: 9.5,
@@ -254,19 +370,20 @@ class _LogsScreenState extends State<LogsScreen> {
         actions: [
           IconButton(
             onPressed: () {
-              setState(() {
-                _autoScroll = !_autoScroll;
-              });
-              if (_autoScroll && _scrollController.hasClients) {
-                _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+              if (isAutoScroll) {
+                _autoScrollController.pause();
+              } else {
+                _autoScrollController.resumeAndScrollToTop();
               }
             },
             icon: Icon(
-              _autoScroll ? Icons.vertical_align_bottom_rounded : Icons.pause_circle_outline_rounded,
-              color: _autoScroll ? AppColors.cyberCyan : AppColors.textMuted,
+              isAutoScroll ? Icons.vertical_align_top_rounded : Icons.pause_circle_outline_rounded,
+              color: isAutoScroll ? AppColors.cyberCyan : AppColors.textMuted,
               size: 20,
             ),
-            tooltip: _autoScroll ? 'Автопрокрутка активна' : 'Автопрокрутка на паузе',
+            tooltip: isAutoScroll
+                ? 'Автопрокрутка к новым активна'
+                : 'Автопрокрутка на паузе (нажмите, чтобы перейти к новым)',
           ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.copy_rounded, color: AppColors.cyberCyan, size: 20),
@@ -343,12 +460,31 @@ class _LogsScreenState extends State<LogsScreen> {
               color: AppColors.voidBlack,
               child: filtered.isEmpty
                   ? _buildEmptyState()
-                  : ListView.separated(
-                      controller: _scrollController,
-                      padding: const EdgeInsets.all(10),
-                      itemCount: filtered.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 6),
-                      itemBuilder: (context, index) => _buildLogCard(filtered[index]),
+                  : NotificationListener<ScrollStartNotification>(
+                      onNotification: (notification) {
+                        if (notification.dragDetails != null) {
+                          _autoScrollController.onUserDragStart();
+                        }
+                        return false;
+                      },
+                      child: ListView.builder(
+                        controller: _autoScrollController.scrollController,
+                        padding: const EdgeInsets.all(10),
+                        itemCount: filtered.length,
+                        itemBuilder: (context, index) {
+                          final entry = filtered[index];
+                          final isLast = index == filtered.length - 1;
+                          return SmoothLogReveal(
+                            key: ValueKey('log_${entry.id}'),
+                            animate: _newEntryIds.contains(entry.id),
+                            onRevealStarted: () => _newEntryIds.remove(entry.id),
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: isLast ? 0 : 6),
+                              child: _buildLogCard(entry),
+                            ),
+                          );
+                        },
+                      ),
                     ),
             ),
           ),
@@ -374,11 +510,7 @@ class _LogsScreenState extends State<LogsScreen> {
                   height: 36,
                   child: TextField(
                     controller: _searchController,
-                    onChanged: (value) {
-                      setState(() {
-                        _searchQuery = value;
-                      });
-                    },
+                    onChanged: (value) => _updateFilter(() => _searchQuery = value),
                     style: const TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 11.5,
@@ -399,9 +531,7 @@ class _LogsScreenState extends State<LogsScreen> {
                               icon: const Icon(Icons.close_rounded, size: 15, color: AppColors.textMuted),
                               onPressed: () {
                                 _searchController.clear();
-                                setState(() {
-                                  _searchQuery = '';
-                                });
+                                _updateFilter(() => _searchQuery = '');
                               },
                             )
                           : null,
@@ -449,7 +579,7 @@ class _LogsScreenState extends State<LogsScreen> {
                   label: 'ВСЕ УРОВНИ',
                   isSelected: _selectedLevels.isEmpty,
                   color: AppColors.cyberCyan,
-                  onTap: () => setState(() => _selectedLevels.clear()),
+                  onTap: () => _updateFilter(() => _selectedLevels.clear()),
                 ),
                 const SizedBox(width: 6),
                 for (final level in [LogLevel.error, LogLevel.warn, LogLevel.info, LogLevel.debug]) ...[
@@ -458,7 +588,7 @@ class _LogsScreenState extends State<LogsScreen> {
                     isSelected: _selectedLevels.contains(level),
                     color: _levelColor(level),
                     onTap: () {
-                      setState(() {
+                      _updateFilter(() {
                         if (!_selectedLevels.remove(level)) {
                           _selectedLevels.add(level);
                         }
@@ -479,7 +609,7 @@ class _LogsScreenState extends State<LogsScreen> {
                   label: 'ВСЕ ИСТОЧНИКИ',
                   isSelected: _selectedCategories.isEmpty,
                   color: AppColors.skyBlue,
-                  onTap: () => setState(() => _selectedCategories.clear()),
+                  onTap: () => _updateFilter(() => _selectedCategories.clear()),
                 ),
                 const SizedBox(width: 6),
                 for (final cat in LogCategory.values) ...[
@@ -488,7 +618,7 @@ class _LogsScreenState extends State<LogsScreen> {
                     isSelected: _selectedCategories.contains(cat),
                     color: _categoryColor(cat),
                     onTap: () {
-                      setState(() {
+                      _updateFilter(() {
                         if (!_selectedCategories.remove(cat)) {
                           _selectedCategories.add(cat);
                         }

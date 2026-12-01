@@ -17,6 +17,7 @@ import '../../core/utils/formatters.dart';
 import '../widgets/connect_power_button.dart';
 import '../widgets/cyber_card.dart';
 import '../widgets/multidimensional_space.dart';
+import '../widgets/smooth_log_reveal.dart';
 import '../widgets/status_badge.dart';
 import '../widgets/telemetry_bar.dart';
 import '../widgets/traffic_card.dart';
@@ -46,11 +47,17 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isLoading = true;
   String _routingMode = AppConstants.routeModeSmart;
 
+  static const int _maxMiniLogs = 100;
+  static const int _maxMiniAnimatedBatch = 8;
+
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
   StreamSubscription<LogEntry>? _logsSub;
   Timer? _logThrottleTimer;
   List<LogEntry> _recentLogs = [];
+  List<LogEntry> _miniLogs = [];
+  final Set<int> _newMiniLogIds = {};
+  late final LogAutoScrollController _miniLogsAutoScroll;
   Timer? _pingTimer;
   bool _isPingRunning = false;
   bool _isSpeedTestRunning = false;
@@ -74,6 +81,13 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void initState() {
     super.initState();
+    _miniLogsAutoScroll = LogAutoScrollController(
+      topThreshold: 8.0,
+      onStateChanged: () {
+        if (mounted) setState(() {});
+      },
+      onResumedAtTop: _syncMiniLogsOnResume,
+    );
     WidgetsBinding.instance.addObserver(this);
     _isWindowActive = (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) == AppLifecycleState.resumed;
     _initApp();
@@ -128,6 +142,7 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       _isRouteActive = true;
     });
+    _refreshMiniLogsOnReturn();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _checkCardVisibility();
@@ -241,12 +256,22 @@ class _HomeScreenState extends State<HomeScreen>
     });
 
     _recentLogs = List.of(VpnService.recentLogs);
+    _miniLogs = _takeLatestReversed(VpnService.logHistory);
     _logsSub = VpnService.logsStream.listen((_) {
       if (mounted && (_logThrottleTimer == null || !_logThrottleTimer!.isActive)) {
         _logThrottleTimer = Timer(const Duration(milliseconds: 300), () {
-          if (mounted) {
-            setState(() {
-              _recentLogs = List.of(VpnService.recentLogs);
+          if (!mounted) return;
+          setState(() {
+            _recentLogs = List.of(VpnService.recentLogs);
+            if (_miniLogsAutoScroll.autoScroll) {
+              _applyLatestMiniLogs(animateNew: true);
+            }
+          });
+          if (_miniLogsAutoScroll.autoScroll) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _miniLogsAutoScroll.autoScroll) {
+                _miniLogsAutoScroll.scrollToTopSmoothly();
+              }
             });
           }
         });
@@ -424,6 +449,7 @@ class _HomeScreenState extends State<HomeScreen>
     WidgetsBinding.instance.removeObserver(this);
     LinkpcApp.routeObserver.unsubscribe(this);
     _scrollController.dispose();
+    _miniLogsAutoScroll.dispose();
     _statusSub?.cancel();
     _trafficSub?.cancel();
     _logsSub?.cancel();
@@ -724,6 +750,69 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  List<LogEntry> _takeLatestReversed(List<LogEntry> history) {
+    if (history.isEmpty) return const [];
+    final start = history.length > _maxMiniLogs ? history.length - _maxMiniLogs : 0;
+    final result = <LogEntry>[];
+    for (int i = history.length - 1; i >= start; i--) {
+      result.add(history[i]);
+    }
+    return result;
+  }
+
+  void _applyLatestMiniLogs({required bool animateNew}) {
+    final latest = _takeLatestReversed(VpnService.logHistory);
+    if (animateNew && latest.isNotEmpty) {
+      final newIds = <int>[];
+      if (_miniLogs.isEmpty) {
+        if (latest.length <= _maxMiniAnimatedBatch) {
+          for (final entry in latest) {
+            newIds.add(entry.id);
+          }
+        }
+      } else {
+        final prevNewestId = _miniLogs.first.id;
+        for (final entry in latest) {
+          if (entry.id <= prevNewestId) break;
+          newIds.add(entry.id);
+          if (newIds.length > _maxMiniAnimatedBatch) break;
+        }
+      }
+      if (newIds.length <= _maxMiniAnimatedBatch) {
+        _newMiniLogIds.addAll(newIds);
+      }
+    } else if (!animateNew) {
+      _newMiniLogIds.clear();
+    }
+    _miniLogs = latest;
+  }
+
+  void _syncMiniLogsOnResume() {
+    final sc = _miniLogsAutoScroll.scrollController;
+    final atTop = sc.hasClients && sc.offset <= _miniLogsAutoScroll.topThreshold;
+    _applyLatestMiniLogs(animateNew: atTop);
+  }
+
+  void _refreshMiniLogsOnReturn() {
+    final history = VpnService.logHistory;
+    if (history.length < _miniLogs.length) {
+      _miniLogsAutoScroll.autoScroll = true;
+    }
+    setState(() {
+      _recentLogs = List.of(VpnService.recentLogs);
+      if (_miniLogsAutoScroll.autoScroll) {
+        _applyLatestMiniLogs(animateNew: false);
+      }
+    });
+    if (_miniLogsAutoScroll.autoScroll) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _miniLogsAutoScroll.autoScroll) {
+          _miniLogsAutoScroll.scrollToTopSmoothly();
+        }
+      });
+    }
+  }
+
   Widget _buildDiagnosticsCard() {
     final hasErrors = _recentLogs.any((entry) => entry.level == LogLevel.error);
 
@@ -758,83 +847,88 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ],
               ),
-              InkWell(
-                onTap: _openLogs,
-                child: const Text(
-                  'ЖУРНАЛ →',
-                  style: TextStyle(
-                    color: AppColors.cyberCyan,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    fontFamily: 'monospace',
+              Row(
+                children: [
+                  if (!_miniLogsAutoScroll.autoScroll) ...[
+                    InkWell(
+                      onTap: _miniLogsAutoScroll.resumeAndScrollToTop,
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        child: Text(
+                          '↑ К НОВЫМ',
+                          style: TextStyle(
+                            color: AppColors.skyBlue,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  InkWell(
+                    onTap: _openLogs,
+                    child: const Text(
+                      'ЖУРНАЛ →',
+                      style: TextStyle(
+                        color: AppColors.cyberCyan,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
             ],
           ),
           const SizedBox(height: 10),
           Container(
             width: double.infinity,
+            height: 132,
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
               color: AppColors.voidBlack,
               border: Border.all(color: AppColors.border),
             ),
-            child: _recentLogs.isEmpty
-                ? const Text(
-                    'Ожидание сетевой активности шлюза (включите тумблер)...',
-                    style: TextStyle(color: AppColors.textMuted, fontSize: 10, fontFamily: 'monospace'),
+            child: _miniLogs.isEmpty
+                ? const Align(
+                    alignment: Alignment.topLeft,
+                    child: Text(
+                      'Ожидание сетевой активности шлюза (включите тумблер)...',
+                      style: TextStyle(color: AppColors.textMuted, fontSize: 10, fontFamily: 'monospace'),
+                    ),
                   )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: _recentLogs.map((entry) {
-                      final color = entry.level == LogLevel.error
-                          ? AppColors.error
-                          : (entry.level == LogLevel.warn
-                              ? AppColors.warning
-                              : (entry.category == LogCategory.network
-                                  ? AppColors.neonEmerald
-                                  : AppColors.textSecondary));
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              entry.shortTime,
-                              style: const TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 9.5,
-                                color: AppColors.textMuted,
-                              ),
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              '[${entry.level.shortLabel}]',
-                              style: TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.bold,
-                                color: color,
-                              ),
-                            ),
-                            const SizedBox(width: 5),
-                            Expanded(
-                              child: Text(
-                                '[${entry.tag}] ${entry.message}',
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 9.5,
-                                  color: color,
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }).toList(),
+                : NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      if (notification is ScrollStartNotification &&
+                          notification.dragDetails != null) {
+                        _miniLogsAutoScroll.onUserDragStart();
+                      }
+                      // Keep inner mini-log scroll independent from HomeScreen visibility tracking.
+                      return true;
+                    },
+                    child: Scrollbar(
+                      controller: _miniLogsAutoScroll.scrollController,
+                      thickness: 2.5,
+                      radius: const Radius.circular(2),
+                      child: ListView.builder(
+                        controller: _miniLogsAutoScroll.scrollController,
+                        physics: const ClampingScrollPhysics(),
+                        padding: EdgeInsets.zero,
+                        itemCount: _miniLogs.length,
+                        itemBuilder: (context, index) {
+                          final entry = _miniLogs[index];
+                          return SmoothLogReveal(
+                            key: ValueKey('mini_log_${entry.id}'),
+                            animate: _newMiniLogIds.contains(entry.id),
+                            onRevealStarted: () => _newMiniLogIds.remove(entry.id),
+                            child: _buildMiniLogRow(entry),
+                          );
+                        },
+                      ),
+                    ),
                   ),
           ),
           const SizedBox(height: 8),
@@ -847,7 +941,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               InkWell(
                 onTap: () {
-                  final text = VpnService.logHistory.map((e) => e.toFormattedLine()).join('\n');
+                  final text = VpnService.logHistory.reversed.map((e) => e.toFormattedLine()).join('\n');
                   Clipboard.setData(ClipboardData(text: text));
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
@@ -868,6 +962,55 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMiniLogRow(LogEntry entry) {
+    final color = entry.level == LogLevel.error
+        ? AppColors.error
+        : (entry.level == LogLevel.warn
+            ? AppColors.warning
+            : (entry.category == LogCategory.network
+                ? AppColors.neonEmerald
+                : AppColors.textSecondary));
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            entry.shortTime,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              color: AppColors.textMuted,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            '[${entry.level.shortLabel}]',
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 9.5,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Expanded(
+            child: Text(
+              '[${entry.tag}] ${entry.message}',
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 9.5,
+                color: color,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ],
       ),
