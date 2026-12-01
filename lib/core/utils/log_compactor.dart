@@ -85,6 +85,7 @@ class _RawMatch {
 /// and exports without dropping any log information.
 class LogCompactor {
   static final RegExp _tokenRegex = RegExp(
+    r'''(?<pkg>(?<=found package name:\s).+$)|'''
     r'''(?<url>https?:\/\/[^\s"'<>]+)|'''
     r'''(?<uuid>\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)|'''
     r'''(?<path>(?:[A-Za-z]:\\|\/)(?:[\w.\-]+(?:\/|\\))+[\w.\-]+)|'''
@@ -93,7 +94,7 @@ class LogCompactor {
     r'''(?<kv>\b([a-zA-Z_][a-zA-Z0-9_]*)=([^\s,;]+))|'''
     r'''(?<size>\b\d+(?:\.\d+)?\s?(?:KiB|MiB|GiB|KB|MB|GB|TB|Kbps|Mbps|Gbps|bps|B)\b)|'''
     r'''(?<dur>\b\d+(?:\.\d+)?\s?(?:ns|us|µs|ms|s|m|h)\b)|'''
-    r'''(?<host>\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}\.?(?::\d{1,5})?\b)|'''
+    r'''(?<host>\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}\b(?:\.(?=\s|$)|:\d{1,5}\b)?)|'''
     r'''(?<str>'[^'\n]{2,80}'|"[^"\n]{2,80}")|'''
     r'''(?<num>(?<![\w.])(?:#\d+|\bv?\d+(?:\.\d+)*\b))''',
   );
@@ -106,7 +107,9 @@ class LogCompactor {
   static MessagePattern extractPattern(String message) {
     final rawMatches = <_RawMatch>[];
     for (final m in _tokenRegex.allMatches(message)) {
-      if (m.namedGroup('url') != null) {
+      if (m.namedGroup('pkg') != null) {
+        rawMatches.add(_RawMatch(start: m.start, end: m.end, baseKey: 'pkg', value: m.group(0)!.trim()));
+      } else if (m.namedGroup('url') != null) {
         rawMatches.add(_RawMatch(start: m.start, end: m.end, baseKey: 'url', value: m.group(0)!));
       } else if (m.namedGroup('uuid') != null) {
         rawMatches.add(_RawMatch(start: m.start, end: m.end, baseKey: 'uuid', value: m.group(0)!));
@@ -249,8 +252,17 @@ class LogCompactor {
           }
         }
 
-        // Inline constant parameters back into displayMessage so only truly
-        // varying slots remain as placeholders.
+        // Inline constant parameters and renumber remaining varied slots sequentially
+        // so removing a constant slot never leaves gaps like #4 -> #6.
+        final variedBaseTotals = <String, int>{};
+        for (final slotKey in firstPattern.slotKeys) {
+          if (slotValueCounts[slotKey]!.length > 1) {
+            final base = slotKey.split('#').first;
+            variedBaseTotals[base] = (variedBaseTotals[base] ?? 0) + 1;
+          }
+        }
+
+        final variedBaseSeen = <String, int>{};
         final tpl = firstPattern.template;
         final buf = StringBuffer();
         var pos = 0;
@@ -264,8 +276,12 @@ class LogCompactor {
           if (counts.length == 1) {
             buf.write(counts.keys.first);
           } else {
-            buf.write(tpl.substring(start, end));
-            variedParams[slotKey] = counts;
+            final base = slotKey.split('#').first;
+            final nextNum = (variedBaseSeen[base] ?? 0) + 1;
+            variedBaseSeen[base] = nextNum;
+            final cleanKey = variedBaseTotals[base]! > 1 ? '$base#$nextNum' : base;
+            buf.write('{$cleanKey}');
+            variedParams[cleanKey] = counts;
           }
           pos = end;
         }
@@ -319,7 +335,8 @@ class LogCompactor {
   }
 
   /// Formats a map of `value -> count` losslessly, collapsing contiguous
-  /// single-count integer sequences (e.g. `101..108`) when compacting.
+  /// single-count integer sequences (including fixed-width zero-padded sequences
+  /// like `0001..0005`) when compacting.
   static List<String> formatValueCounts(
     Map<String, int> counts, {
     bool collapseContiguousInts = true,
@@ -328,16 +345,31 @@ class LogCompactor {
 
     if (collapseContiguousInts && counts.length >= 3 && counts.values.every((c) => c == 1)) {
       final ints = <int>[];
-      var allStrictInts = true;
+      int? padWidth;
+      var compatible = true;
+
       for (final k in counts.keys) {
         final parsed = int.tryParse(k);
-        if (parsed == null || parsed.toString() != k) {
-          allStrictInts = false;
+        if (parsed == null || parsed < 0) {
+          compatible = false;
+          break;
+        }
+        final isZeroPadded = k.length > 1 && k.startsWith('0');
+        if (isZeroPadded) {
+          if (padWidth == null && ints.isEmpty) {
+            padWidth = k.length;
+          } else if (padWidth != k.length) {
+            compatible = false;
+            break;
+          }
+        } else if (padWidth != null || parsed.toString() != k) {
+          compatible = false;
           break;
         }
         ints.add(parsed);
       }
-      if (allStrictInts) {
+
+      if (compatible) {
         ints.sort();
         final runs = <String>[];
         var runStart = ints.first;
@@ -346,12 +378,12 @@ class LogCompactor {
           if (ints[i] == runEnd + 1) {
             runEnd = ints[i];
           } else {
-            runs.add(_formatIntRun(runStart, runEnd));
+            runs.add(_formatIntRun(runStart, runEnd, padWidth: padWidth));
             runStart = ints[i];
             runEnd = ints[i];
           }
         }
-        runs.add(_formatIntRun(runStart, runEnd));
+        runs.add(_formatIntRun(runStart, runEnd, padWidth: padWidth));
         return runs;
       }
     }
@@ -361,10 +393,11 @@ class LogCompactor {
         .toList(growable: false);
   }
 
-  static String _formatIntRun(int start, int end) {
-    if (end - start >= 2) return '$start..$end';
-    if (end == start + 1) return '$start, $end';
-    return '$start';
+  static String _formatIntRun(int start, int end, {int? padWidth}) {
+    String fmt(int n) => padWidth != null ? n.toString().padLeft(padWidth, '0') : '$n';
+    if (end - start >= 2) return '${fmt(start)}..${fmt(end)}';
+    if (end == start + 1) return '${fmt(start)}, ${fmt(end)}';
+    return fmt(start);
   }
 
   /// Visually shortens long identifiers (UUIDs, filesystem paths, long URLs)
@@ -464,7 +497,13 @@ class LogCompactor {
         out.writeln('  params: $paramsText');
       }
       if (group.variedFields.isNotEmpty) {
-        final fieldsText = group.variedFields.entries.map((e) {
+        // Put high-signal diagnostic fields (e.g. elapsed, error) before noisy IDs (tick, conn).
+        final orderedEntries = group.variedFields.entries.toList()
+          ..sort((a, b) {
+            int rank(String k) => (k == 'tick' || k == 'conn') ? 1 : 0;
+            return rank(a.key).compareTo(rank(b.key));
+          });
+        final fieldsText = orderedEntries.map((e) {
           final formatted = formatValueCounts(e.value);
           return '${e.key}=[${formatted.join(', ')}]';
         }).join(' | ');

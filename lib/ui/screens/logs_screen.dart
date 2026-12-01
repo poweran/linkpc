@@ -59,7 +59,6 @@ class _LogsScreenState extends State<LogsScreen> {
       onResumedAtTop: _flushPausedLogs,
     );
 
-    _logs.addAll(_buildHeaderEntries());
     _logs.addAll(VpnService.logHistory);
 
     _loadNativeData();
@@ -131,29 +130,13 @@ class _LogsScreenState extends State<LogsScreen> {
     }
   }
 
-  List<LogEntry> _buildHeaderEntries() {
-    return [
-      LogEntry(
-        level: LogLevel.info,
-        category: LogCategory.system,
-        tag: 'System',
-        message: 'Консоль диагностики linkpc инициализирована',
-        fields: {
-          'version': AppConstants.displayVersion,
-          'core': 'sing-box (libbox)',
-          'transport': 'XHTTP',
-        },
-      ),
-    ];
-  }
-
   Future<void> _loadNativeData() async {
     final prevCount = _logs.length;
     final nativeLogs = await VpnService.getNativeLogs();
     final path = await VpnService.getNativeLogFilePath();
     if (!mounted) return;
 
-    if (!_autoScrollController.autoScroll && prevCount > 1) {
+    if (!_autoScrollController.autoScroll && prevCount > 0) {
       setState(() {
         _logFilePath = path;
       });
@@ -167,14 +150,13 @@ class _LogsScreenState extends State<LogsScreen> {
     setState(() {
       _logFilePath = path;
       _logs.clear();
-      _logs.addAll(_buildHeaderEntries());
       _logs.addAll(loaded);
       if (_logs.length > _maxLogs) {
         _logs.removeRange(0, _logs.length - _maxLogs);
       }
 
-      if (prevCount > 1 && loaded.length > prevCount - 1) {
-        final addedCount = loaded.length - (prevCount - 1);
+      if (prevCount > 0 && loaded.length > prevCount) {
+        final addedCount = loaded.length - prevCount;
         if (addedCount <= _maxAnimatedBatch) {
           final newer = loaded.sublist(loaded.length - addedCount);
           for (final entry in newer) {
@@ -739,41 +721,45 @@ class _LogsScreenState extends State<LogsScreen> {
       body: Column(
         children: [
           _buildSearchAndFilters(levelCounts, categoryCounts),
-          if (_logFilePath != null && _logFilePath!.isNotEmpty)
-            InkWell(
-              onTap: () {
-                Clipboard.setData(ClipboardData(text: _logFilePath!));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Путь к файлу логов скопирован'),
-                    backgroundColor: AppColors.cyberCyan,
-                  ),
-                );
-              },
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                color: AppColors.voidDark,
-                child: Row(
-                  children: [
-                    const Icon(Icons.insert_drive_file_outlined, size: 12, color: AppColors.textMuted),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'NDJSON: $_logFilePath',
-                        style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 9.5,
-                          color: AppColors.textMuted,
-                        ),
-                        overflow: TextOverflow.ellipsis,
+          InkWell(
+            onTap: (_logFilePath != null && _logFilePath!.isNotEmpty)
+                ? () {
+                    Clipboard.setData(ClipboardData(text: _logFilePath!));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Путь к файлу логов скопирован'),
+                        backgroundColor: AppColors.cyberCyan,
                       ),
+                    );
+                  }
+                : null,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              color: AppColors.voidDark,
+              child: Row(
+                children: [
+                  const Icon(Icons.terminal_rounded, size: 12, color: AppColors.textMuted),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      (_logFilePath != null && _logFilePath!.isNotEmpty)
+                          ? '${AppConstants.displayVersion} • libbox/XHTTP • $_logFilePath'
+                          : '${AppConstants.displayVersion} • sing-box (libbox) • XHTTP',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 9.5,
+                        color: AppColors.textMuted,
+                      ),
+                      overflow: TextOverflow.ellipsis,
                     ),
+                  ),
+                  if (_logFilePath != null && _logFilePath!.isNotEmpty)
                     const Icon(Icons.content_copy, size: 11, color: AppColors.textMuted),
-                  ],
-                ),
+                ],
               ),
             ),
+          ),
           const Divider(height: 1, color: AppColors.border),
           Expanded(
             child: Container(

@@ -725,12 +725,16 @@ class VpnService {
       });
 
       if (res == true) {
-        logStructured(
-          'Туннель linkpc успешно запущен',
-          tag: 'Service',
-          category: LogCategory.service,
-        );
-        _setStatus(VpnStatus.connected);
+        // On Android, LinkpcVpnService emits the real 'connected' status and log
+        // once libbox finishes asynchronous startup.
+        if (!Platform.isAndroid) {
+          logStructured(
+            'Туннель linkpc успешно запущен',
+            tag: 'Service',
+            category: LogCategory.service,
+          );
+          _setStatus(VpnStatus.connected);
+        }
       } else {
         logStructured(
           'Не удалось инициализировать туннель',
