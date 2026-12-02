@@ -499,7 +499,7 @@ class LogCompactor {
 
   /// Returns the normalized grouping key for [entry] (context + message template),
   /// independent of chronological position or lifecycle epoch.
-  static String baseGroupKey(LogEntry entry, [ParsedPattern? pattern]) {
+  static String baseGroupKey(LogEntry entry, [MessagePattern? pattern]) {
     final resolved = pattern ?? extractPattern(entry.message);
     final component = entry.fields['component']?.toString() ?? '';
     return '${entry.level.index}|${entry.category.index}|${entry.tag}|$component|${resolved.template}';
