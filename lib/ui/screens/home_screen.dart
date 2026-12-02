@@ -125,6 +125,9 @@ class _HomeScreenState extends State<HomeScreen>
         _isWindowActive = isActive;
       });
       _onMeasurementConditionsChanged();
+      if (isActive) {
+        _loadNativeMiniLogs();
+      }
     }
   }
 
@@ -278,6 +281,7 @@ class _HomeScreenState extends State<HomeScreen>
         _revealNextMiniLog();
       }
     });
+    _loadNativeMiniLogs();
 
     final token = StorageService.getToken();
     if (token == null || token.isEmpty) {
@@ -910,6 +914,24 @@ class _HomeScreenState extends State<HomeScreen>
         if (mounted) _newMiniLogIds.clear();
       });
     }
+  }
+
+  Future<void> _loadNativeMiniLogs() async {
+    final prevCount = _miniLogs.length;
+    final loaded = await VpnService.getNativeLogs();
+    if (!mounted) return;
+    if (loaded.isEmpty && prevCount == 0) return;
+
+    _miniRevealTimer?.cancel();
+    _miniRevealTimer = null;
+    _miniRevealQueue.clear();
+
+    setState(() {
+      _recentLogs = List.of(VpnService.recentLogs);
+      if (_miniLogsAutoScroll.autoScroll || _miniLogs.isEmpty) {
+        _applyLatestMiniLogs(animateNew: false);
+      }
+    });
   }
 
   void _refreshMiniLogsOnReturn() {

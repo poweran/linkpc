@@ -205,7 +205,7 @@ class VpnService {
     if (Platform.isAndroid) {
       try {
         final list = await _channel.invokeMethod<List<dynamic>>('getLogs');
-        if (list != null) {
+        if (list != null && list.isNotEmpty) {
           return LogService.replaceWithNativeLogs(list);
         }
       } catch (_) {
