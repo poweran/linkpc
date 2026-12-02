@@ -68,6 +68,7 @@ class _HomeScreenState extends State<HomeScreen>
   final ValueNotifier<int> _miniLogsVersionNotifier = ValueNotifier<int>(0);
   late final LogAutoScrollController _miniLogsAutoScroll;
   bool _miniGroupSimilar = StorageService.getLogsGroupSimilar();
+  bool _miniGroupTimeline = StorageService.getLogsGroupTimeline();
   bool _miniCompactMode = StorageService.getLogsCompactMode();
   bool _miniFoldContext = StorageService.getLogsFoldContext();
   Timer? _pingTimer;
@@ -770,6 +771,7 @@ class _HomeScreenState extends State<HomeScreen>
       _miniLogs,
       maxBurstGap: const Duration(seconds: 4),
       maxInterveningBuckets: 0,
+      byTimeline: _miniGroupTimeline,
     );
   }
 
@@ -920,6 +922,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
     setState(() {
       _miniGroupSimilar = StorageService.getLogsGroupSimilar();
+      _miniGroupTimeline = StorageService.getLogsGroupTimeline();
       _miniCompactMode = StorageService.getLogsCompactMode();
       _miniFoldContext = StorageService.getLogsFoldContext();
       _recentLogs = List.of(VpnService.recentLogs);
@@ -1060,8 +1063,26 @@ class _HomeScreenState extends State<HomeScreen>
                   activeColor: AppColors.neonEmerald,
                   compact: true,
                   onChanged: (val) {
-                    setState(() => _miniGroupSimilar = val);
+                    setState(() {
+                      _miniGroupSimilar = val;
+                      _cachedMiniGroups = null;
+                    });
                     StorageService.setLogsGroupSimilar(val);
+                  },
+                ),
+                const SizedBox(width: 6),
+                LogToggleSwitch(
+                  label: 'ТАЙМЛАЙН',
+                  value: _miniGroupTimeline,
+                  activeColor: AppColors.skyBlue,
+                  compact: true,
+                  enabled: _miniGroupSimilar,
+                  onChanged: (val) {
+                    setState(() {
+                      _miniGroupTimeline = val;
+                      _cachedMiniGroups = null;
+                    });
+                    StorageService.setLogsGroupTimeline(val);
                   },
                 ),
                 const SizedBox(width: 6),

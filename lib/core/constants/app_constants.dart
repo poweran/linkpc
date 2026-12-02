@@ -3,7 +3,7 @@ class AppConstants {
 
   /// Injected at compile-time via: flutter build ... --dart-define=APP_VERSION=v1.0.20
   /// Defaults to latest tag if not provided during build
-  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.75');
+  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.76');
 
   /// Clean semantic version without 'v' prefix (e.g. '1.0.17')
   static String get appVersion =>
@@ -36,6 +36,7 @@ class AppConstants {
   static const String prefLastPing = 'linkpc_last_ping';
   static const String prefDesktopMode = 'linkpc_desktop_mode';
   static const String prefLogsGroupSimilar = 'linkpc_logs_group_similar';
+  static const String prefLogsGroupTimeline = 'linkpc_logs_group_timeline';
   static const String prefLogsCompactMode = 'linkpc_logs_compact_mode';
   static const String prefLogsFoldContext = 'linkpc_logs_fold_context';
 

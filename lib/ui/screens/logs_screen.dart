@@ -58,6 +58,7 @@ class _LogsScreenState extends State<LogsScreen> {
   int _anchorRequestId = 0;
 
   bool _groupSimilar = StorageService.getLogsGroupSimilar();
+  bool _groupTimeline = StorageService.getLogsGroupTimeline();
   bool _compactMode = StorageService.getLogsCompactMode();
   bool _foldContext = StorageService.getLogsFoldContext();
 
@@ -265,10 +266,11 @@ class _LogsScreenState extends State<LogsScreen> {
               [newMatch],
               maxBurstGap: const Duration(seconds: 4),
               maxInterveningBuckets: 0,
+              byTimeline: _groupTimeline,
             );
             _cachedGroups!.addAll(created);
             _newEntryIds.add(newMatch.id);
-          } else {
+          } else if (_groupTimeline) {
             final first = _cachedGroups!.first;
             final probe = LogCompactor.groupEntries(
               [newMatch, first.newest],
@@ -284,6 +286,26 @@ class _LogsScreenState extends State<LogsScreen> {
               _cachedGroups![0] = merged.first;
             } else {
               _cachedGroups!.insert(0, probe.first);
+              _newEntryIds.add(newMatch.id);
+            }
+          } else {
+            final newBaseKey = LogCompactor.baseGroupKey(newMatch);
+            final matchIndex = _cachedGroups!.indexWhere(
+              (g) => LogCompactor.baseGroupKey(g.newest) == newBaseKey,
+            );
+            if (matchIndex != -1) {
+              final existing = _cachedGroups!.removeAt(matchIndex);
+              final merged = LogCompactor.groupEntries(
+                [newMatch, ...existing.entries],
+                byTimeline: false,
+              );
+              _cachedGroups!.insert(0, merged.first);
+            } else {
+              final created = LogCompactor.groupEntries(
+                [newMatch],
+                byTimeline: false,
+              );
+              _cachedGroups!.insert(0, created.first);
               _newEntryIds.add(newMatch.id);
             }
           }
@@ -414,6 +436,7 @@ class _LogsScreenState extends State<LogsScreen> {
       filtered,
       maxBurstGap: const Duration(seconds: 4),
       maxInterveningBuckets: 0,
+      byTimeline: _groupTimeline,
     );
   }
 
@@ -482,9 +505,11 @@ class _LogsScreenState extends State<LogsScreen> {
   void _updateViewMode(VoidCallback mutate) {
     final anchor = _captureScrollAnchor();
     final prevGroupSimilar = _groupSimilar;
+    final prevGroupTimeline = _groupTimeline;
     setState(() {
       mutate();
-      if (_groupSimilar != prevGroupSimilar) {
+      if (_groupSimilar != prevGroupSimilar ||
+          _groupTimeline != prevGroupTimeline) {
         _invalidateDerivedLogsCache(onlyGroups: true);
       }
     });
@@ -1266,6 +1291,21 @@ class _LogsScreenState extends State<LogsScreen> {
                       _selectedGroupKey = null;
                     });
                     StorageService.setLogsGroupSimilar(val);
+                  },
+                ),
+                const SizedBox(width: 6),
+                LogToggleSwitch(
+                  label: 'ТАЙМЛАЙН',
+                  value: _groupTimeline,
+                  activeColor: AppColors.skyBlue,
+                  enabled: _groupSimilar,
+                  onChanged: (val) {
+                    _updateViewMode(() {
+                      _groupTimeline = val;
+                      _expandedKeys.clear();
+                      _selectedGroupKey = null;
+                    });
+                    StorageService.setLogsGroupTimeline(val);
                   },
                 ),
                 const SizedBox(width: 6),

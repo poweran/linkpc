@@ -497,13 +497,26 @@ class LogCompactor {
         m.contains('инициализация туннеля');
   }
 
-  /// Groups newest-first [entries] by context, session/burst window, and
-  /// parameterized message template, preserving chronological burst order.
+  /// Returns the normalized grouping key for [entry] (context + message template),
+  /// independent of chronological position or lifecycle epoch.
+  static String baseGroupKey(LogEntry entry, [ParsedPattern? pattern]) {
+    final resolved = pattern ?? extractPattern(entry.message);
+    final component = entry.fields['component']?.toString() ?? '';
+    return '${entry.level.index}|${entry.category.index}|${entry.tag}|$component|${resolved.template}';
+  }
+
+  /// Groups newest-first [entries] by context and parameterized message template.
+  ///
+  /// When [byTimeline] is `true` (default), groups respect chronological order,
+  /// [maxBurstGap], [maxInterveningBuckets], and [splitOnLifecycle].
+  /// When [byTimeline] is `false`, all matching entries across the entire input
+  /// are combined into a single group ordered by each group's newest entry.
   static List<LogGroup> groupEntries(
     List<LogEntry> newestFirstEntries, {
     Duration maxBurstGap = const Duration(seconds: 90),
     bool splitOnLifecycle = true,
     int? maxInterveningBuckets,
+    bool byTimeline = true,
   }) {
     if (newestFirstEntries.isEmpty) return const [];
 
@@ -513,19 +526,19 @@ class LogCompactor {
 
     for (final entry in newestFirstEntries) {
       final pattern = extractPattern(entry.message);
-      final component = entry.fields['component']?.toString() ?? '';
-      final baseKey =
-          '${entry.level.index}|${entry.category.index}|${entry.tag}|$component|${pattern.template}';
-      final activeKey = '$epoch|$baseKey';
+      final baseKey = baseGroupKey(entry, pattern);
+      final activeKey = byTimeline ? '$epoch|$baseKey' : baseKey;
 
       final bucket = activeByContext[activeKey];
-      final withinGap = bucket != null &&
-          bucket.lastTimestamp.difference(entry.timestamp).abs() <= maxBurstGap;
-      final withinSpan = bucket != null &&
-          (maxInterveningBuckets == null ||
-              (orderedBuckets.length - 1 - bucket.bucketIndex) <= maxInterveningBuckets);
+      final canMerge = bucket != null &&
+          (!byTimeline ||
+              (bucket.lastTimestamp.difference(entry.timestamp).abs() <=
+                      maxBurstGap &&
+                  (maxInterveningBuckets == null ||
+                      (orderedBuckets.length - 1 - bucket.bucketIndex) <=
+                          maxInterveningBuckets)));
 
-      if (bucket == null || !withinGap || !withinSpan) {
+      if (!canMerge) {
         final created = _BurstBucket(
           baseKey: baseKey,
           bucketIndex: orderedBuckets.length,
@@ -539,7 +552,7 @@ class LogCompactor {
         bucket.lastTimestamp = entry.timestamp;
       }
 
-      if (splitOnLifecycle && _isLifecycleBoundary(entry)) {
+      if (byTimeline && splitOnLifecycle && _isLifecycleBoundary(entry)) {
         epoch++;
       }
     }

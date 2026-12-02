@@ -56,6 +56,14 @@ class StorageService {
     await _prefs?.setBool(AppConstants.prefLogsGroupSimilar, val);
   }
 
+  static bool getLogsGroupTimeline() {
+    return _prefs?.getBool(AppConstants.prefLogsGroupTimeline) ?? true;
+  }
+
+  static Future<void> setLogsGroupTimeline(bool val) async {
+    await _prefs?.setBool(AppConstants.prefLogsGroupTimeline, val);
+  }
+
   static bool getLogsCompactMode() {
     return _prefs?.getBool(AppConstants.prefLogsCompactMode) ?? false;
   }
