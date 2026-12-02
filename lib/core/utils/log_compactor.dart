@@ -503,12 +503,12 @@ class LogCompactor {
     List<LogEntry> newestFirstEntries, {
     Duration maxBurstGap = const Duration(seconds: 90),
     bool splitOnLifecycle = true,
+    int? maxInterveningBuckets,
   }) {
     if (newestFirstEntries.isEmpty) return const [];
 
     final orderedBuckets = <_BurstBucket>[];
     final activeByContext = <String, _BurstBucket>{};
-    final burstCounter = <String, int>{};
     var epoch = 0;
 
     for (final entry in newestFirstEntries) {
@@ -518,20 +518,22 @@ class LogCompactor {
           '${entry.level.index}|${entry.category.index}|${entry.tag}|$component|${pattern.template}';
       final activeKey = '$epoch|$baseKey';
 
-      var bucket = activeByContext[activeKey];
+      final bucket = activeByContext[activeKey];
       final withinGap = bucket != null &&
           bucket.lastTimestamp.difference(entry.timestamp).abs() <= maxBurstGap;
+      final withinSpan = bucket != null &&
+          (maxInterveningBuckets == null ||
+              (orderedBuckets.length - 1 - bucket.bucketIndex) <= maxInterveningBuckets);
 
-      if (bucket == null || !withinGap) {
-        final burstIdx = burstCounter[baseKey] ?? 0;
-        burstCounter[baseKey] = burstIdx + 1;
-        bucket = _BurstBucket(
-          groupKey: '$baseKey#b$burstIdx',
+      if (bucket == null || !withinGap || !withinSpan) {
+        final created = _BurstBucket(
+          baseKey: baseKey,
+          bucketIndex: orderedBuckets.length,
           items: [_ParsedEntry(entry, pattern)],
           lastTimestamp: entry.timestamp,
         );
-        activeByContext[activeKey] = bucket;
-        orderedBuckets.add(bucket);
+        activeByContext[activeKey] = created;
+        orderedBuckets.add(created);
       } else {
         bucket.items.add(_ParsedEntry(entry, pattern));
         bucket.lastTimestamp = entry.timestamp;
@@ -601,9 +603,10 @@ class LogCompactor {
   static LogGroup _buildLogGroup(_BurstBucket bucket) {
     final items = bucket.items;
     final entries = items.map((e) => e.entry).toList(growable: false);
+    final stableGroupKey = '${bucket.baseKey}#id${entries.last.id}';
 
     if (items.length == 1) {
-      return _buildSingleGroup(groupKey: bucket.groupKey, item: items.first);
+      return _buildSingleGroup(groupKey: stableGroupKey, item: items.first);
     }
 
     final firstMsg = entries.first.message;
@@ -734,7 +737,7 @@ class LogCompactor {
     );
 
     return LogGroup(
-      groupKey: bucket.groupKey,
+      groupKey: stableGroupKey,
       entries: entries,
       displayMessage: displayMessage,
       commonFields: commonFields,
@@ -1143,12 +1146,14 @@ class LogCompactor {
 
 class _BurstBucket {
   _BurstBucket({
-    required this.groupKey,
+    required this.baseKey,
+    required this.bucketIndex,
     required this.items,
     required this.lastTimestamp,
   });
 
-  final String groupKey;
+  final String baseKey;
+  final int bucketIndex;
   final List<_ParsedEntry> items;
   DateTime lastTimestamp;
 }

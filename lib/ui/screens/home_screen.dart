@@ -764,33 +764,49 @@ class _HomeScreenState extends State<HomeScreen>
     return result;
   }
 
+  List<LogGroup> _groupedMiniLogs() {
+    if (!_miniGroupSimilar) return const <LogGroup>[];
+    return _cachedMiniGroups ??= LogCompactor.groupEntries(
+      _miniLogs,
+      maxBurstGap: const Duration(seconds: 4),
+      maxInterveningBuckets: 2,
+    );
+  }
+
   void _applyLatestMiniLogs({required bool animateNew}) {
+    final prevNewestId = _miniLogs.isNotEmpty ? _miniLogs.first.id : -1;
     final latest = _takeLatestReversed(VpnService.logHistory);
-    if (animateNew && latest.isNotEmpty) {
+    _miniLogs = latest;
+    _cachedMiniGroups = null;
+    _singleMiniGroupCache.clear();
+
+    if (!animateNew || latest.isEmpty) {
+      _newMiniLogIds.clear();
+      return;
+    }
+
+    if (_miniGroupSimilar) {
+      final groups = _groupedMiniLogs();
       final newIds = <int>[];
-      if (_miniLogs.isEmpty) {
-        if (latest.length <= _maxMiniAnimatedBatch) {
-          for (final entry in latest) {
-            newIds.add(entry.id);
-          }
-        }
-      } else {
-        final prevNewestId = _miniLogs.first.id;
-        for (final entry in latest) {
-          if (entry.id <= prevNewestId) break;
-          newIds.add(entry.id);
-          if (newIds.length > _maxMiniAnimatedBatch) break;
-        }
+      for (final g in groups) {
+        if (g.newest.id <= prevNewestId) break;
+        newIds.add(g.newest.id);
+        if (newIds.length > _maxMiniAnimatedBatch) break;
       }
       if (newIds.length <= _maxMiniAnimatedBatch) {
         _newMiniLogIds.addAll(newIds);
       }
-    } else if (!animateNew) {
-      _newMiniLogIds.clear();
+    } else {
+      final newIds = <int>[];
+      for (final entry in latest) {
+        if (entry.id <= prevNewestId) break;
+        newIds.add(entry.id);
+        if (newIds.length > _maxMiniAnimatedBatch) break;
+      }
+      if (newIds.length <= _maxMiniAnimatedBatch) {
+        _newMiniLogIds.addAll(newIds);
+      }
     }
-    _miniLogs = latest;
-    _cachedMiniGroups = null;
-    _singleMiniGroupCache.clear();
   }
 
   void _syncMiniLogsOnResume() {
@@ -866,9 +882,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _buildDiagnosticsCard() {
     final hasErrors = _recentLogs.any((entry) => entry.level == LogLevel.error);
-    final miniGroups = _miniGroupSimilar
-        ? (_cachedMiniGroups ??= LogCompactor.groupEntries(_miniLogs))
-        : const <LogGroup>[];
+    final miniGroups = _groupedMiniLogs();
     final miniItemCount = _miniGroupSimilar ? miniGroups.length : _miniLogs.length;
 
     return CyberCard(

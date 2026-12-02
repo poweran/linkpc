@@ -101,9 +101,13 @@ class _LogsScreenState extends State<LogsScreen> {
     _incomingBatch.clear();
 
     if (_autoScrollController.autoScroll) {
+      final prevNewestId = _logs.isNotEmpty ? _logs.last.id : -1;
       setState(() {
-        _appendLogs(_logs, batch, animateMatches: true);
+        _appendLogs(_logs, batch, animateMatches: !_groupSimilar);
         _invalidateDerivedLogsCache();
+        if (_groupSimilar) {
+          _markNewGroupedEntries(prevNewestId: prevNewestId);
+        }
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -127,16 +131,33 @@ class _LogsScreenState extends State<LogsScreen> {
     if (_pausedLogs.isEmpty || !mounted) return;
     final atTop = _autoScrollController.scrollController.hasClients &&
         _autoScrollController.scrollController.offset <= _autoScrollController.topThreshold;
+    final prevNewestId = _logs.isNotEmpty ? _logs.last.id : -1;
     setState(() {
-      _appendLogs(_logs, _pausedLogs, animateMatches: atTop);
+      _appendLogs(_logs, _pausedLogs, animateMatches: atTop && !_groupSimilar);
       _pausedLogs.clear();
       _pausedCountNotifier.value = 0;
       _invalidateDerivedLogsCache();
+      if (atTop && _groupSimilar) {
+        _markNewGroupedEntries(prevNewestId: prevNewestId);
+      }
     });
     if (_newEntryIds.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _newEntryIds.clear();
       });
+    }
+  }
+
+  void _markNewGroupedEntries({required int prevNewestId}) {
+    final groups = _groupedLogs(_filteredLogs);
+    final newIds = <int>[];
+    for (final g in groups) {
+      if (g.newest.id <= prevNewestId) break;
+      newIds.add(g.newest.id);
+      if (newIds.length > _maxAnimatedBatch) break;
+    }
+    if (newIds.length <= _maxAnimatedBatch) {
+      _newEntryIds.addAll(newIds);
     }
   }
 
@@ -247,7 +268,11 @@ class _LogsScreenState extends State<LogsScreen> {
 
   List<LogGroup> _groupedLogs(List<LogEntry> filtered) {
     if (!_groupSimilar) return const <LogGroup>[];
-    return _cachedGroups ??= LogCompactor.groupEntries(filtered);
+    return _cachedGroups ??= LogCompactor.groupEntries(
+      filtered,
+      maxBurstGap: const Duration(seconds: 4),
+      maxInterveningBuckets: 2,
+    );
   }
 
   Map<LogLevel, int> get _levelCounts {
