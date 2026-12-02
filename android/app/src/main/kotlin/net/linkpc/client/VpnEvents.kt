@@ -37,6 +37,8 @@ object VpnEvents {
     private var lastTotalDown: Long = 0L
     @Volatile
     private var lastTrafficDispatchTime = 0L
+    @Volatile
+    private var lastLoggedStatus: String? = null
 
     private val pendingLogsLock = Any()
     private val pendingLogs = ArrayList<Map<String, Any>>()
@@ -493,17 +495,20 @@ object VpnEvents {
         } catch (_: Exception) {}
     }
 
-    fun sendStatus(status: String, connectedTime: Long = 0L) {
+    fun sendStatus(status: String, connectedTime: Long = 0L, emitLog: Boolean = true) {
         val effectiveTime = if (connectedTime > 0) connectedTime else LinkpcVpnService.connectedTimeMillis
-        log(
-            tag = "Status",
-            message = "Состояние VPN изменено: $status",
-            level = if (status == "error") "error" else "info",
-            fields = buildMap {
-                put("state", status)
-                if (effectiveTime > 0) put("connectedTime", effectiveTime)
-            }
-        )
+        if (emitLog && status != lastLoggedStatus) {
+            lastLoggedStatus = status
+            log(
+                tag = "Status",
+                message = "Состояние VPN изменено: $status",
+                level = if (status == "error") "error" else "info",
+                fields = buildMap {
+                    put("state", status)
+                    if (effectiveTime > 0) put("connectedTime", effectiveTime)
+                }
+            )
+        }
         mainHandler.post {
             try {
                 val map = mutableMapOf<String, Any>(

@@ -144,7 +144,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     @Synchronized
     private fun startTunnel(config: String) {
         if (isRunning) {
-            VpnEvents.sendStatus("connected", connectedTimeMillis)
+            VpnEvents.sendStatus("connected", connectedTimeMillis, emitLog = false)
             VpnEvents.log("Service", "Туннель уже запущен")
             return
         }
