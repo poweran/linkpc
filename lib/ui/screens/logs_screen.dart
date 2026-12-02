@@ -22,7 +22,7 @@ class LogsScreen extends StatefulWidget {
 
 class _LogsScreenState extends State<LogsScreen> {
   static const int _maxLogs = 1500;
-  static const int _maxAnimatedBatch = 10;
+  static const int _maxAnimatedBatch = 20;
   static final RegExp _slotRegex = RegExp(r'\{[a-zA-Z0-9_#]+\}');
 
   final List<LogEntry> _logs = [];
@@ -271,7 +271,7 @@ class _LogsScreenState extends State<LogsScreen> {
     return _cachedGroups ??= LogCompactor.groupEntries(
       filtered,
       maxBurstGap: const Duration(seconds: 4),
-      maxInterveningBuckets: 2,
+      maxInterveningBuckets: 0,
     );
   }
 
@@ -1307,7 +1307,19 @@ class _LogsScreenState extends State<LogsScreen> {
                       height: _compactMode ? 1.25 : 1.35,
                     ),
                   ),
-                  if (hasPreview) ...[
+                  if (_groupSimilar)
+                    AnimatedSize(
+                      duration: const Duration(milliseconds: 280),
+                      curve: Curves.easeOutSine,
+                      alignment: Alignment.topCenter,
+                      child: hasPreview
+                          ? Padding(
+                              padding: EdgeInsets.only(top: _compactMode ? 3 : 6),
+                              child: _buildGroupPreview(group),
+                            )
+                          : const SizedBox(width: double.infinity, height: 0),
+                    )
+                  else if (hasPreview) ...[
                     SizedBox(height: _compactMode ? 3 : 6),
                     _buildGroupPreview(group),
                   ],

@@ -51,7 +51,7 @@ class _HomeScreenState extends State<HomeScreen>
   String _routingMode = AppConstants.routeModeSmart;
 
   static const int _maxMiniLogs = 100;
-  static const int _maxMiniAnimatedBatch = 8;
+  static const int _maxMiniAnimatedBatch = 16;
 
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
@@ -769,7 +769,7 @@ class _HomeScreenState extends State<HomeScreen>
     return _cachedMiniGroups ??= LogCompactor.groupEntries(
       _miniLogs,
       maxBurstGap: const Duration(seconds: 4),
-      maxInterveningBuckets: 2,
+      maxInterveningBuckets: 0,
     );
   }
 
