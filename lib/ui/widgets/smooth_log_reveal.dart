@@ -105,8 +105,8 @@ class _SmoothLogScrollPosition extends ScrollPositionWithSingleContext {
       return;
     }
 
-    // Tiny high-frequency precision trackpad events can apply directly.
-    if (_pointerScrollTarget == null && delta.abs() <= 4.0) {
+    // Fine high-frequency precision trackpad events can apply directly.
+    if (_pointerScrollTarget == null && delta.abs() <= 10.0) {
       super.pointerScroll(delta);
       return;
     }
@@ -117,7 +117,7 @@ class _SmoothLogScrollPosition extends ScrollPositionWithSingleContext {
     );
 
     final distance = (targetPixels - pixels).abs();
-    final durationMs = (210 + (distance * 0.35)).round().clamp(220, 380);
+    final durationMs = (150 + (distance * 0.25)).round().clamp(160, 280);
 
     final pointerActivity = _PointerDrivenScrollActivity(
       this,
@@ -145,8 +145,8 @@ class _SmoothLogScrollPosition extends ScrollPositionWithSingleContext {
 class LogAutoScrollController {
   LogAutoScrollController({
     this.topThreshold = 12.0,
-    this.scrollDuration = const Duration(milliseconds: 360),
-    this.scrollCurve = Curves.easeInOut,
+    this.scrollDuration = const Duration(milliseconds: 340),
+    this.scrollCurve = Curves.easeOutSine,
     this.onStateChanged,
     this.onResumedAtTop,
   }) {
@@ -330,15 +330,13 @@ class SmoothLogReveal extends StatefulWidget {
   const SmoothLogReveal({
     super.key,
     required this.animate,
-    this.animateOnUpdate = false,
-    this.duration = const Duration(milliseconds: 360),
-    this.curve = Curves.easeInOut,
+    this.duration = const Duration(milliseconds: 340),
+    this.curve = Curves.easeOutSine,
     this.onRevealStarted,
     required this.child,
   });
 
   final bool animate;
-  final bool animateOnUpdate;
   final Duration duration;
   final Curve curve;
   final VoidCallback? onRevealStarted;
@@ -353,13 +351,27 @@ class _SmoothLogRevealState extends State<SmoothLogReveal>
   AnimationController? _controller;
   CurvedAnimation? _sizeAnimation;
   CurvedAnimation? _opacityAnimation;
-  bool _animating = false;
 
   @override
   void initState() {
     super.initState();
     if (widget.animate) {
-      _startReveal();
+      final controller = AnimationController(
+        vsync: this,
+        duration: widget.duration,
+      );
+      _controller = controller;
+      _sizeAnimation = CurvedAnimation(
+        parent: controller,
+        curve: widget.curve,
+      );
+      _opacityAnimation = CurvedAnimation(
+        parent: controller,
+        curve: const Interval(0.0, 0.75, curve: Curves.easeOut),
+      );
+      // Mark as started immediately so recycling/rebuilding never replays it.
+      widget.onRevealStarted?.call();
+      controller.forward();
     }
   }
 
@@ -367,44 +379,7 @@ class _SmoothLogRevealState extends State<SmoothLogReveal>
   void didUpdateWidget(covariant SmoothLogReveal oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.animate) {
-      if (widget.animateOnUpdate && !_animating) {
-        _startReveal(restart: true);
-      } else {
-        widget.onRevealStarted?.call();
-      }
-    }
-  }
-
-  void _startReveal({bool restart = false}) {
-    final controller = _controller ??= AnimationController(
-      vsync: this,
-      duration: widget.duration,
-    )..addStatusListener(_handleStatusChanged);
-
-    _sizeAnimation ??= CurvedAnimation(
-      parent: controller,
-      curve: widget.curve,
-    );
-    _opacityAnimation ??= CurvedAnimation(
-      parent: controller,
-      curve: const Interval(0.10, 0.92, curve: Curves.easeOut),
-    );
-
-    _animating = true;
-    // Mark as started immediately so recycling/rebuilding never replays it.
-    widget.onRevealStarted?.call();
-    if (restart) {
-      controller.forward(from: 0.0);
-    } else {
-      controller.forward();
-    }
-  }
-
-  void _handleStatusChanged(AnimationStatus status) {
-    if (status == AnimationStatus.completed && mounted && _animating) {
-      setState(() {
-        _animating = false;
-      });
+      widget.onRevealStarted?.call();
     }
   }
 
@@ -418,15 +393,17 @@ class _SmoothLogRevealState extends State<SmoothLogReveal>
 
   @override
   Widget build(BuildContext context) {
-    if (!_animating || _sizeAnimation == null || _opacityAnimation == null) {
+    final sizeAnimation = _sizeAnimation;
+    final opacityAnimation = _opacityAnimation;
+    if (sizeAnimation == null || opacityAnimation == null) {
       return widget.child;
     }
 
     return SizeTransition(
-      sizeFactor: _sizeAnimation!,
+      sizeFactor: sizeAnimation,
       axisAlignment: 1.0,
       child: FadeTransition(
-        opacity: _opacityAnimation!,
+        opacity: opacityAnimation,
         child: widget.child,
       ),
     );

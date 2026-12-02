@@ -22,7 +22,7 @@ class LogsScreen extends StatefulWidget {
 
 class _LogsScreenState extends State<LogsScreen> {
   static const int _maxLogs = 1500;
-  static const int _maxAnimatedBatch = 24;
+  static const int _maxAnimatedBatch = 10;
   static final RegExp _slotRegex = RegExp(r'\{[a-zA-Z0-9_#]+\}');
 
   final List<LogEntry> _logs = [];
@@ -902,8 +902,6 @@ class _LogsScreenState extends State<LogsScreen> {
                           final itemKeyStr = _groupSimilar
                               ? 'group_${group.groupKey}'
                               : 'log_${group.newest.id}';
-                          final prevMounted = _mountedItems[itemKeyStr];
-                          final movedUp = prevMounted != null && index < prevMounted.index;
 
                           return _MountedLogItem(
                             key: ValueKey('mounted_$itemKeyStr'),
@@ -914,7 +912,6 @@ class _LogsScreenState extends State<LogsScreen> {
                             child: SmoothLogReveal(
                               key: ValueKey(itemKeyStr),
                               animate: _newEntryIds.contains(group.newest.id),
-                              animateOnUpdate: movedUp,
                               onRevealStarted: () => _newEntryIds.remove(group.newest.id),
                               child: Padding(
                                 padding: EdgeInsets.only(bottom: isLast ? 0 : gap),

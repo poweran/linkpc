@@ -51,7 +51,7 @@ class _HomeScreenState extends State<HomeScreen>
   String _routingMode = AppConstants.routeModeSmart;
 
   static const int _maxMiniLogs = 100;
-  static const int _maxMiniAnimatedBatch = 16;
+  static const int _maxMiniAnimatedBatch = 8;
 
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
