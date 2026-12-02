@@ -10,7 +10,7 @@ class LogAutoScrollController {
     this.topThreshold = 12.0,
     this.scrollDuration = const Duration(milliseconds: 280),
     this.scrollCurve = Curves.easeOutCubic,
-    required this.onStateChanged,
+    this.onStateChanged,
     this.onResumedAtTop,
   }) {
     scrollController.addListener(_handleScroll);
@@ -20,11 +20,19 @@ class LogAutoScrollController {
   final double topThreshold;
   final Duration scrollDuration;
   final Curve scrollCurve;
-  final VoidCallback onStateChanged;
+  final VoidCallback? onStateChanged;
   final VoidCallback? onResumedAtTop;
 
-  bool autoScroll = true;
+  final ValueNotifier<bool> autoScrollNotifier = ValueNotifier<bool>(true);
+  bool get autoScroll => autoScrollNotifier.value;
+  set autoScroll(bool value) {
+    if (autoScrollNotifier.value != value) {
+      autoScrollNotifier.value = value;
+    }
+  }
+
   bool _isProgrammaticScroll = false;
+  bool _isUserDragging = false;
   bool _disposed = false;
 
   void _handleScroll() {
@@ -38,15 +46,15 @@ class LogAutoScrollController {
     if (atTop && !autoScroll) {
       autoScroll = true;
       onResumedAtTop?.call();
-      onStateChanged();
-      if (offset > 0.5) {
+      onStateChanged?.call();
+      if (!_isUserDragging && offset > 0.5) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           scrollToTopSmoothly();
         });
       }
     } else if (!atTop && autoScroll) {
       autoScroll = false;
-      onStateChanged();
+      onStateChanged?.call();
     }
   }
 
@@ -54,11 +62,35 @@ class LogAutoScrollController {
   /// drags the scrollable so an in-flight auto-scroll can be interrupted cleanly.
   void onUserDragStart() {
     _isProgrammaticScroll = false;
+    _isUserDragging = true;
+  }
+
+  /// Clears the programmatic scroll guard when a mouse wheel / pointer scroll
+  /// interrupts an in-flight auto-scroll.
+  void onUserPointerScroll() {
+    _isProgrammaticScroll = false;
+  }
+
+  /// Marks the end of an active finger/pointer drag and snaps cleanly to top
+  /// if auto-scroll resumed near offset 0.
+  void onUserDragEnd() {
+    if (!_isUserDragging) return;
+    _isUserDragging = false;
+    if (_disposed || !scrollController.hasClients) return;
+    if (autoScroll &&
+        scrollController.offset > 0.5 &&
+        scrollController.offset <= topThreshold) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed && !_isUserDragging && autoScroll) {
+          scrollToTopSmoothly();
+        }
+      });
+    }
   }
 
   /// Smoothly animates the scroll position to the newest entries at offset 0.
   Future<void> scrollToTopSmoothly() async {
-    if (_disposed || !scrollController.hasClients) return;
+    if (_disposed || !scrollController.hasClients || _isUserDragging) return;
     if (scrollController.offset <= 0.5) return;
 
     _isProgrammaticScroll = true;
@@ -77,9 +109,10 @@ class LogAutoScrollController {
 
   /// Resumes auto-scroll, flushes pending entries, and smoothly scrolls to top.
   void resumeAndScrollToTop() {
+    _isUserDragging = false;
     autoScroll = true;
     onResumedAtTop?.call();
-    onStateChanged();
+    onStateChanged?.call();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       scrollToTopSmoothly();
     });
@@ -89,7 +122,7 @@ class LogAutoScrollController {
   void pause() {
     if (!autoScroll) return;
     autoScroll = false;
-    onStateChanged();
+    onStateChanged?.call();
   }
 
   /// Jumps directly to [offset] without firing user-scroll side effects,
@@ -106,7 +139,7 @@ class LogAutoScrollController {
           if (atTop) {
             onResumedAtTop?.call();
           }
-          onStateChanged();
+          onStateChanged?.call();
         }
       }
     } finally {
@@ -118,6 +151,7 @@ class LogAutoScrollController {
     _disposed = true;
     scrollController.removeListener(_handleScroll);
     scrollController.dispose();
+    autoScrollNotifier.dispose();
   }
 }
 

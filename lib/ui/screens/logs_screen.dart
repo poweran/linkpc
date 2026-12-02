@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -27,10 +28,17 @@ class _LogsScreenState extends State<LogsScreen> {
   final List<LogEntry> _incomingBatch = [];
   final List<LogEntry> _pausedLogs = [];
   final Set<int> _newEntryIds = {};
+  final ValueNotifier<int> _pausedCountNotifier = ValueNotifier<int>(0);
   Timer? _batchFlushTimer;
   StreamSubscription<LogEntry>? _logSub;
   late final LogAutoScrollController _autoScrollController;
   final TextEditingController _searchController = TextEditingController();
+
+  List<LogEntry>? _cachedFilteredLogs;
+  List<LogGroup>? _cachedGroups;
+  Map<LogLevel, int>? _cachedLevelCounts;
+  Map<LogCategory, int>? _cachedCategoryCounts;
+  final Map<int, LogGroup> _singleGroupCache = {};
 
   final Set<LogLevel> _selectedLevels = {};
   final Set<LogCategory> _selectedCategories = {};
@@ -55,9 +63,6 @@ class _LogsScreenState extends State<LogsScreen> {
     super.initState();
     _autoScrollController = LogAutoScrollController(
       topThreshold: 12.0,
-      onStateChanged: () {
-        if (mounted) setState(() {});
-      },
       onResumedAtTop: _flushPausedLogs,
     );
 
@@ -72,6 +77,21 @@ class _LogsScreenState extends State<LogsScreen> {
     });
   }
 
+  void _invalidateDerivedLogsCache({
+    bool clearSingleCache = false,
+    bool onlyGroups = false,
+  }) {
+    _cachedGroups = null;
+    if (!onlyGroups) {
+      _cachedFilteredLogs = null;
+      _cachedLevelCounts = null;
+      _cachedCategoryCounts = null;
+      if (clearSingleCache) {
+        _singleGroupCache.clear();
+      }
+    }
+  }
+
   void _flushIncomingBatch() {
     _batchFlushTimer = null;
     if (!mounted || _incomingBatch.isEmpty) return;
@@ -82,6 +102,7 @@ class _LogsScreenState extends State<LogsScreen> {
     if (_autoScrollController.autoScroll) {
       setState(() {
         _appendLogs(_logs, batch, animateMatches: true);
+        _invalidateDerivedLogsCache();
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _autoScrollController.autoScroll) {
@@ -89,22 +110,26 @@ class _LogsScreenState extends State<LogsScreen> {
         }
       });
     } else {
-      // Keep the viewport anchored while the user reads older entries below.
-      setState(() {
-        _pausedLogs.addAll(batch);
-        if (_pausedLogs.length > _maxLogs) {
-          _pausedLogs.removeRange(0, _pausedLogs.length - _maxLogs);
-        }
-      });
+      // Keep the viewport anchored while the user reads older entries below
+      // without rebuilding the entire log list on every incoming batch.
+      _pausedLogs.addAll(batch);
+      if (_pausedLogs.length > _maxLogs) {
+        _pausedLogs.removeRange(0, _pausedLogs.length - _maxLogs);
+      }
+      _pausedCountNotifier.value = _pausedLogs.length;
     }
   }
 
   void _flushPausedLogs() {
-    if (_pausedLogs.isEmpty) return;
+    if (_pausedLogs.isEmpty || !mounted) return;
     final atTop = _autoScrollController.scrollController.hasClients &&
         _autoScrollController.scrollController.offset <= _autoScrollController.topThreshold;
-    _appendLogs(_logs, _pausedLogs, animateMatches: atTop);
-    _pausedLogs.clear();
+    setState(() {
+      _appendLogs(_logs, _pausedLogs, animateMatches: atTop);
+      _pausedLogs.clear();
+      _pausedCountNotifier.value = 0;
+      _invalidateDerivedLogsCache();
+    });
   }
 
   void _appendLogs(
@@ -114,7 +139,11 @@ class _LogsScreenState extends State<LogsScreen> {
   }) {
     target.addAll(additions);
     if (target.length > _maxLogs) {
-      target.removeRange(0, target.length - _maxLogs);
+      final removeCount = target.length - _maxLogs;
+      for (int i = 0; i < removeCount; i++) {
+        _singleGroupCache.remove(target[i].id);
+      }
+      target.removeRange(0, removeCount);
     }
 
     if (!animateMatches) return;
@@ -161,6 +190,7 @@ class _LogsScreenState extends State<LogsScreen> {
       if (_logs.length > _maxLogs) {
         _logs.removeRange(0, _logs.length - _maxLogs);
       }
+      _invalidateDerivedLogsCache(clearSingleCache: true);
 
       if (prevCount > 0 && loaded.length > prevCount) {
         final addedCount = loaded.length - prevCount;
@@ -184,6 +214,10 @@ class _LogsScreenState extends State<LogsScreen> {
 
   /// Filtered logs in reverse-chronological order (newest at top, oldest at bottom).
   List<LogEntry> get _filteredLogs {
+    return _cachedFilteredLogs ??= _computeFilteredLogs();
+  }
+
+  List<LogEntry> _computeFilteredLogs() {
     final result = <LogEntry>[];
     for (int i = _logs.length - 1; i >= 0; i--) {
       final entry = _logs[i];
@@ -201,7 +235,16 @@ class _LogsScreenState extends State<LogsScreen> {
     return result;
   }
 
+  List<LogGroup> _groupedLogs(List<LogEntry> filtered) {
+    if (!_groupSimilar) return const <LogGroup>[];
+    return _cachedGroups ??= LogCompactor.groupEntries(filtered);
+  }
+
   Map<LogLevel, int> get _levelCounts {
+    return _cachedLevelCounts ??= _computeLevelCounts();
+  }
+
+  Map<LogLevel, int> _computeLevelCounts() {
     final counts = {
       for (final level in LogLevel.values) level: 0,
     };
@@ -221,6 +264,10 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   Map<LogCategory, int> get _categoryCounts {
+    return _cachedCategoryCounts ??= _computeCategoryCounts();
+  }
+
+  Map<LogCategory, int> _computeCategoryCounts() {
     final counts = {
       for (final cat in LogCategory.values) cat: 0,
     };
@@ -250,14 +297,19 @@ class _LogsScreenState extends State<LogsScreen> {
     setState(() {
       _newEntryIds.clear();
       mutate();
+      _invalidateDerivedLogsCache();
     });
     _scheduleRestoreAnchor(anchor);
   }
 
   void _updateViewMode(VoidCallback mutate) {
     final anchor = _captureScrollAnchor();
+    final prevGroupSimilar = _groupSimilar;
     setState(() {
       mutate();
+      if (_groupSimilar != prevGroupSimilar) {
+        _invalidateDerivedLogsCache(onlyGroups: true);
+      }
     });
     _scheduleRestoreAnchor(anchor);
   }
@@ -337,7 +389,7 @@ class _LogsScreenState extends State<LogsScreen> {
       final filtered = _filteredLogs;
       if (filtered.isEmpty) return;
 
-      final groups = _groupSimilar ? LogCompactor.groupEntries(filtered) : null;
+      final groups = _groupSimilar ? _groupedLogs(filtered) : null;
       final itemCount = _groupSimilar ? groups!.length : filtered.length;
       if (itemCount == 0) return;
 
@@ -580,6 +632,7 @@ class _LogsScreenState extends State<LogsScreen> {
       _logs.clear();
       _incomingBatch.clear();
       _pausedLogs.clear();
+      _pausedCountNotifier.value = 0;
       _newEntryIds.clear();
       _expandedKeys.clear();
       _expandedFullGroupKeys.clear();
@@ -588,11 +641,14 @@ class _LogsScreenState extends State<LogsScreen> {
       _mountedItems.clear();
       _autoScrollController.autoScroll = true;
       _logs.addAll(VpnService.logHistory);
+      _invalidateDerivedLogsCache(clearSingleCache: true);
     });
   }
 
-  LogGroup _singleEntryGroup(LogEntry entry) =>
-      LogCompactor.singleGroup(entry, groupKey: 'single_${entry.id}');
+  LogGroup _singleEntryGroup(LogEntry entry) => _singleGroupCache.putIfAbsent(
+        entry.id,
+        () => LogCompactor.singleGroup(entry, groupKey: 'single_${entry.id}'),
+      );
 
   Color _levelColor(LogLevel level) {
     switch (level) {
@@ -627,6 +683,7 @@ class _LogsScreenState extends State<LogsScreen> {
     _batchFlushTimer?.cancel();
     _logSub?.cancel();
     _autoScrollController.dispose();
+    _pausedCountNotifier.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -634,17 +691,10 @@ class _LogsScreenState extends State<LogsScreen> {
   @override
   Widget build(BuildContext context) {
     final filtered = _filteredLogs;
-    final groups = _groupSimilar ? LogCompactor.groupEntries(filtered) : const <LogGroup>[];
+    final groups = _groupedLogs(filtered);
     final itemCount = _groupSimilar ? groups.length : filtered.length;
     final levelCounts = _levelCounts;
     final categoryCounts = _categoryCounts;
-    final isAutoScroll = _autoScrollController.autoScroll;
-    final statusSuffix = isAutoScroll
-        ? ' • АВТОСКРОЛЛ'
-        : (_pausedLogs.isNotEmpty ? ' • ПАУЗА (+${_pausedLogs.length})' : ' • ПАУЗА');
-    final countHeader = _groupSimilar
-        ? '${groups.length} ГРУПП (${filtered.length}/${_logs.length})$statusSuffix'
-        : '${filtered.length} / ${_logs.length} ЗАПИСЕЙ$statusSuffix';
 
     return Scaffold(
       backgroundColor: AppColors.voidBlack,
@@ -664,34 +714,57 @@ class _LogsScreenState extends State<LogsScreen> {
                 letterSpacing: 0.8,
               ),
             ),
-            Text(
-              countHeader,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: AppColors.skyBlue,
-                fontSize: 9.5,
-                fontFamily: 'monospace',
-              ),
+            AnimatedBuilder(
+              animation: Listenable.merge([
+                _autoScrollController.autoScrollNotifier,
+                _pausedCountNotifier,
+              ]),
+              builder: (context, _) {
+                final isAutoScroll = _autoScrollController.autoScroll;
+                final pausedCount = _pausedCountNotifier.value;
+                final statusSuffix = isAutoScroll
+                    ? ' • АВТОСКРОЛЛ'
+                    : (pausedCount > 0 ? ' • ПАУЗА (+$pausedCount)' : ' • ПАУЗА');
+                final countHeader = _groupSimilar
+                    ? '${groups.length} ГРУПП (${filtered.length}/${_logs.length})$statusSuffix'
+                    : '${filtered.length} / ${_logs.length} ЗАПИСЕЙ$statusSuffix';
+                return Text(
+                  countHeader,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.skyBlue,
+                    fontSize: 9.5,
+                    fontFamily: 'monospace',
+                  ),
+                );
+              },
             ),
           ],
         ),
         actions: [
-          IconButton(
-            onPressed: () {
-              if (isAutoScroll) {
-                _autoScrollController.pause();
-              } else {
-                _autoScrollController.resumeAndScrollToTop();
-              }
+          ValueListenableBuilder<bool>(
+            valueListenable: _autoScrollController.autoScrollNotifier,
+            builder: (context, isAutoScroll, _) {
+              return IconButton(
+                onPressed: () {
+                  if (isAutoScroll) {
+                    _autoScrollController.pause();
+                  } else {
+                    _autoScrollController.resumeAndScrollToTop();
+                  }
+                },
+                icon: Icon(
+                  isAutoScroll
+                      ? Icons.vertical_align_top_rounded
+                      : Icons.pause_circle_outline_rounded,
+                  color: isAutoScroll ? AppColors.cyberCyan : AppColors.textMuted,
+                  size: 20,
+                ),
+                tooltip: isAutoScroll
+                    ? 'Автопрокрутка к новым активна'
+                    : 'Автопрокрутка на паузе (нажмите, чтобы перейти к новым)',
+              );
             },
-            icon: Icon(
-              isAutoScroll ? Icons.vertical_align_top_rounded : Icons.pause_circle_outline_rounded,
-              color: isAutoScroll ? AppColors.cyberCyan : AppColors.textMuted,
-              size: 20,
-            ),
-            tooltip: isAutoScroll
-                ? 'Автопрокрутка к новым активна'
-                : 'Автопрокрутка на паузе (нажмите, чтобы перейти к новым)',
           ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.copy_rounded, color: AppColors.cyberCyan, size: 20),
@@ -777,14 +850,26 @@ class _LogsScreenState extends State<LogsScreen> {
               color: AppColors.voidBlack,
               child: itemCount == 0
                   ? _buildEmptyState()
-                  : NotificationListener<ScrollStartNotification>(
-                      onNotification: (notification) {
-                        if (notification.dragDetails != null) {
-                          _autoScrollController.onUserDragStart();
+                  : Listener(
+                      onPointerSignal: (event) {
+                        if (event is PointerScrollEvent) {
+                          _autoScrollController.onUserPointerScroll();
                         }
-                        return false;
                       },
-                      child: ListView.builder(
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification is ScrollStartNotification &&
+                              notification.dragDetails != null) {
+                            _autoScrollController.onUserDragStart();
+                          } else if (notification is ScrollUpdateNotification &&
+                              notification.dragDetails == null) {
+                            _autoScrollController.onUserDragEnd();
+                          } else if (notification is ScrollEndNotification) {
+                            _autoScrollController.onUserDragEnd();
+                          }
+                          return false;
+                        },
+                        child: ListView.builder(
                         key: _listViewportKey,
                         controller: _autoScrollController.scrollController,
                         padding: EdgeInsets.all(_compactMode ? 8 : 10),
@@ -820,6 +905,7 @@ class _LogsScreenState extends State<LogsScreen> {
                           );
                         },
                       ),
+                    ),
                     ),
             ),
           ),
@@ -1133,59 +1219,56 @@ class _LogsScreenState extends State<LogsScreen> {
             width: 1,
           ),
         ),
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(5),
+          child: Stack(
             children: [
-              Container(
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
                 width: _compactMode ? 2.5 : 3,
-                decoration: BoxDecoration(
-                  color: levelColor,
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(6),
-                    bottomLeft: Radius.circular(6),
-                  ),
-                ),
+                child: ColoredBox(color: levelColor),
               ),
-              Expanded(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: _compactMode ? 7 : 9,
-                    vertical: _compactMode ? 4 : 7,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _buildCardHeader(
-                        group: group,
-                        timeLabel: timeLabel,
-                        levelColor: levelColor,
-                        categoryColor: categoryColor,
-                        component: component,
-                        sameContextAsPrev: sameContextAsPrev,
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  (_compactMode ? 2.5 : 3) + (_compactMode ? 7 : 9),
+                  _compactMode ? 4 : 7,
+                  _compactMode ? 7 : 9,
+                  _compactMode ? 4 : 7,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _buildCardHeader(
+                      group: group,
+                      timeLabel: timeLabel,
+                      levelColor: levelColor,
+                      categoryColor: categoryColor,
+                      component: component,
+                      sameContextAsPrev: sameContextAsPrev,
+                    ),
+                    SizedBox(height: _compactMode ? 2.5 : 5),
+                    _buildMessageText(
+                      group.displayMessage,
+                      TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: _compactMode ? 10.5 : 11,
+                        color: group.level == LogLevel.error
+                            ? AppColors.error
+                            : AppColors.textPrimary,
+                        height: _compactMode ? 1.25 : 1.35,
                       ),
-                      SizedBox(height: _compactMode ? 2.5 : 5),
-                      _buildMessageText(
-                        group.displayMessage,
-                        TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: _compactMode ? 10.5 : 11,
-                          color: group.level == LogLevel.error
-                              ? AppColors.error
-                              : AppColors.textPrimary,
-                          height: _compactMode ? 1.25 : 1.35,
-                        ),
-                      ),
-                      if (hasPreview) ...[
-                        SizedBox(height: _compactMode ? 3 : 6),
-                        _buildGroupPreview(group),
-                      ],
-                      if (isExpanded) ...[
-                        const SizedBox(height: 8),
-                        _buildExpandedSection(group),
-                      ],
+                    ),
+                    if (hasPreview) ...[
+                      SizedBox(height: _compactMode ? 3 : 6),
+                      _buildGroupPreview(group),
                     ],
-                  ),
+                    if (isExpanded) ...[
+                      const SizedBox(height: 8),
+                      _buildExpandedSection(group),
+                    ],
+                  ],
                 ),
               ),
             ],

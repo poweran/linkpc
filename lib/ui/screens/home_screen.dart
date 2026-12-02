@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../app.dart';
@@ -58,6 +59,8 @@ class _HomeScreenState extends State<HomeScreen>
   Timer? _logThrottleTimer;
   List<LogEntry> _recentLogs = [];
   List<LogEntry> _miniLogs = [];
+  List<LogGroup>? _cachedMiniGroups;
+  final Map<int, LogGroup> _singleMiniGroupCache = {};
   final Set<int> _newMiniLogIds = {};
   late final LogAutoScrollController _miniLogsAutoScroll;
   bool _miniGroupSimilar = StorageService.getLogsGroupSimilar();
@@ -88,9 +91,6 @@ class _HomeScreenState extends State<HomeScreen>
     super.initState();
     _miniLogsAutoScroll = LogAutoScrollController(
       topThreshold: 8.0,
-      onStateChanged: () {
-        if (mounted) setState(() {});
-      },
       onResumedAtTop: _syncMiniLogsOnResume,
     );
     WidgetsBinding.instance.addObserver(this);
@@ -265,20 +265,16 @@ class _HomeScreenState extends State<HomeScreen>
     _logsSub = VpnService.logsStream.listen((_) {
       if (mounted && (_logThrottleTimer == null || !_logThrottleTimer!.isActive)) {
         _logThrottleTimer = Timer(const Duration(milliseconds: 300), () {
-          if (!mounted) return;
+          if (!mounted || !_miniLogsAutoScroll.autoScroll) return;
           setState(() {
             _recentLogs = List.of(VpnService.recentLogs);
-            if (_miniLogsAutoScroll.autoScroll) {
-              _applyLatestMiniLogs(animateNew: true);
+            _applyLatestMiniLogs(animateNew: true);
+          });
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _miniLogsAutoScroll.autoScroll) {
+              _miniLogsAutoScroll.scrollToTopSmoothly();
             }
           });
-          if (_miniLogsAutoScroll.autoScroll) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted && _miniLogsAutoScroll.autoScroll) {
-                _miniLogsAutoScroll.scrollToTopSmoothly();
-              }
-            });
-          }
         });
       }
     });
@@ -790,12 +786,18 @@ class _HomeScreenState extends State<HomeScreen>
       _newMiniLogIds.clear();
     }
     _miniLogs = latest;
+    _cachedMiniGroups = null;
+    _singleMiniGroupCache.clear();
   }
 
   void _syncMiniLogsOnResume() {
+    if (!mounted) return;
     final sc = _miniLogsAutoScroll.scrollController;
     final atTop = sc.hasClients && sc.offset <= _miniLogsAutoScroll.topThreshold;
-    _applyLatestMiniLogs(animateNew: atTop);
+    setState(() {
+      _recentLogs = List.of(VpnService.recentLogs);
+      _applyLatestMiniLogs(animateNew: atTop);
+    });
   }
 
   void _refreshMiniLogsOnReturn() {
@@ -808,6 +810,7 @@ class _HomeScreenState extends State<HomeScreen>
       _miniCompactMode = StorageService.getLogsCompactMode();
       _miniFoldContext = StorageService.getLogsFoldContext();
       _recentLogs = List.of(VpnService.recentLogs);
+      _cachedMiniGroups = null;
       if (_miniLogsAutoScroll.autoScroll) {
         _applyLatestMiniLogs(animateNew: false);
       }
@@ -821,8 +824,10 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  LogGroup _singleMiniGroup(LogEntry entry) =>
-      LogCompactor.singleGroup(entry, groupKey: 'mini_single_${entry.id}');
+  LogGroup _singleMiniGroup(LogEntry entry) => _singleMiniGroupCache.putIfAbsent(
+        entry.id,
+        () => LogCompactor.singleGroup(entry, groupKey: 'mini_single_${entry.id}'),
+      );
 
   void _copyAllHistory(String mode) {
     final newestFirst = VpnService.logHistory.reversed.toList(growable: false);
@@ -853,8 +858,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _buildDiagnosticsCard() {
     final hasErrors = _recentLogs.any((entry) => entry.level == LogLevel.error);
-    final miniGroups =
-        _miniGroupSimilar ? LogCompactor.groupEntries(_miniLogs) : const <LogGroup>[];
+    final miniGroups = _miniGroupSimilar
+        ? (_cachedMiniGroups ??= LogCompactor.groupEntries(_miniLogs))
+        : const <LogGroup>[];
     final miniItemCount = _miniGroupSimilar ? miniGroups.length : _miniLogs.length;
 
     return CyberCard(
@@ -890,24 +896,32 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               Row(
                 children: [
-                  if (!_miniLogsAutoScroll.autoScroll) ...[
-                    InkWell(
-                      onTap: _miniLogsAutoScroll.resumeAndScrollToTop,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        child: Text(
-                          '↑ К НОВЫМ',
-                          style: TextStyle(
-                            color: AppColors.skyBlue,
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            fontFamily: 'monospace',
+                  ValueListenableBuilder<bool>(
+                    valueListenable: _miniLogsAutoScroll.autoScrollNotifier,
+                    builder: (context, isAutoScroll, _) {
+                      if (isAutoScroll) return const SizedBox.shrink();
+                      return Row(
+                        children: [
+                          InkWell(
+                            onTap: _miniLogsAutoScroll.resumeAndScrollToTop,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              child: Text(
+                                '↑ К НОВЫМ',
+                                style: TextStyle(
+                                  color: AppColors.skyBlue,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  fontFamily: 'monospace',
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
+                          const SizedBox(width: 8),
+                        ],
+                      );
+                    },
+                  ),
                   InkWell(
                     onTap: _openLogs,
                     child: const Text(
@@ -981,44 +995,56 @@ class _HomeScreenState extends State<HomeScreen>
                       style: TextStyle(color: AppColors.textMuted, fontSize: 10, fontFamily: 'monospace'),
                     ),
                   )
-                : NotificationListener<ScrollNotification>(
-                    onNotification: (notification) {
-                      if (notification is ScrollStartNotification &&
-                          notification.dragDetails != null) {
-                        _miniLogsAutoScroll.onUserDragStart();
+                : Listener(
+                    onPointerSignal: (event) {
+                      if (event is PointerScrollEvent) {
+                        _miniLogsAutoScroll.onUserPointerScroll();
                       }
-                      // Keep inner mini-log scroll independent from HomeScreen visibility tracking.
-                      return true;
                     },
-                    child: Scrollbar(
-                      controller: _miniLogsAutoScroll.scrollController,
-                      thickness: 2.5,
-                      radius: const Radius.circular(2),
-                      child: ListView.builder(
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (notification) {
+                        if (notification is ScrollStartNotification &&
+                            notification.dragDetails != null) {
+                          _miniLogsAutoScroll.onUserDragStart();
+                        } else if (notification is ScrollUpdateNotification &&
+                            notification.dragDetails == null) {
+                          _miniLogsAutoScroll.onUserDragEnd();
+                        } else if (notification is ScrollEndNotification) {
+                          _miniLogsAutoScroll.onUserDragEnd();
+                        }
+                        // Keep inner mini-log scroll independent from HomeScreen visibility tracking.
+                        return true;
+                      },
+                      child: Scrollbar(
                         controller: _miniLogsAutoScroll.scrollController,
-                        physics: const ClampingScrollPhysics(),
-                        padding: EdgeInsets.zero,
-                        itemCount: miniItemCount,
-                        itemBuilder: (context, index) {
-                          final group = _miniGroupSimilar
-                              ? miniGroups[index]
-                              : _singleMiniGroup(_miniLogs[index]);
-                          final prevGroup = index > 0
-                              ? (_miniGroupSimilar
-                                  ? miniGroups[index - 1]
-                                  : _singleMiniGroup(_miniLogs[index - 1]))
-                              : null;
-                          final key = _miniGroupSimilar
-                              ? ValueKey('mini_group_${group.groupKey}')
-                              : ValueKey('mini_log_${group.newest.id}');
+                        thickness: 2.5,
+                        radius: const Radius.circular(2),
+                        child: ListView.builder(
+                          controller: _miniLogsAutoScroll.scrollController,
+                          physics: const ClampingScrollPhysics(),
+                          padding: EdgeInsets.zero,
+                          itemCount: miniItemCount,
+                          itemBuilder: (context, index) {
+                            final group = _miniGroupSimilar
+                                ? miniGroups[index]
+                                : _singleMiniGroup(_miniLogs[index]);
+                            final prevGroup = index > 0
+                                ? (_miniGroupSimilar
+                                    ? miniGroups[index - 1]
+                                    : _singleMiniGroup(_miniLogs[index - 1]))
+                                : null;
+                            final key = _miniGroupSimilar
+                                ? ValueKey('mini_group_${group.groupKey}')
+                                : ValueKey('mini_log_${group.newest.id}');
 
-                          return SmoothLogReveal(
-                            key: key,
-                            animate: _newMiniLogIds.contains(group.newest.id),
-                            onRevealStarted: () => _newMiniLogIds.remove(group.newest.id),
-                            child: _buildMiniLogRow(group, prevGroup),
-                          );
-                        },
+                            return SmoothLogReveal(
+                              key: key,
+                              animate: _newMiniLogIds.contains(group.newest.id),
+                              onRevealStarted: () => _newMiniLogIds.remove(group.newest.id),
+                              child: _buildMiniLogRow(group, prevGroup),
+                            );
+                          },
+                        ),
                       ),
                     ),
                   ),

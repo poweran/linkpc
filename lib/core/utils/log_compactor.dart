@@ -44,11 +44,15 @@ class ElapsedStats {
   String get rangeLabel =>
       isConstant ? formatMs(minMs) : '${formatMs(minMs)}–${formatMs(maxMs)}';
 
+  static final RegExp _durationRegex = RegExp(
+    r'^(\d+(?:\.\d+)?)\s*(ns|us|µs|ms|s|m|h)$',
+  );
+
   static double? parseDurationMs(String? raw) {
     if (raw == null) return null;
     final trimmed = raw.trim().toLowerCase();
     if (trimmed.isEmpty) return null;
-    final m = RegExp(r'^(\d+(?:\.\d+)?)\s*(ns|us|µs|ms|s|m|h)$').firstMatch(trimmed);
+    final m = _durationRegex.firstMatch(trimmed);
     if (m == null) return null;
     final val = double.tryParse(m.group(1)!);
     if (val == null) return null;
@@ -269,6 +273,11 @@ class LogCompactor {
     r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
   );
 
+  static final RegExp _httpSchemeRegex = RegExp(r'^https?://');
+
+  static const int _patternCacheMaxEntries = 2048;
+  static final Map<String, MessagePattern> _patternCache = <String, MessagePattern>{};
+
   static const List<String> _primaryKeyPriority = [
     'pkg',
     'target',
@@ -287,6 +296,12 @@ class LogCompactor {
   /// Extracts a normalized message template and ordered dynamic parameters with
   /// semantic slot names for common network/sing-box events.
   static MessagePattern extractPattern(String message) {
+    final cached = _patternCache.remove(message);
+    if (cached != null) {
+      _patternCache[message] = cached;
+      return cached;
+    }
+
     final rawMatches = <_RawMatch>[];
     for (final m in _tokenRegex.allMatches(message)) {
       if (m.namedGroup('pkg') != null) {
@@ -322,56 +337,63 @@ class LogCompactor {
       }
     }
 
+    final MessagePattern pattern;
     if (rawMatches.isEmpty) {
-      return MessagePattern(
+      pattern = MessagePattern(
         template: message,
         slotKeys: const [],
         slotRanges: const [],
         params: const [],
       );
-    }
+    } else {
+      final semanticMatches = _applySemanticSlotNames(message, rawMatches);
 
-    final semanticMatches = _applySemanticSlotNames(message, rawMatches);
-
-    final totalCounts = <String, int>{};
-    for (final rm in semanticMatches) {
-      totalCounts[rm.baseKey] = (totalCounts[rm.baseKey] ?? 0) + 1;
-    }
-
-    final seenCounts = <String, int>{};
-    final buffer = StringBuffer();
-    final slotKeys = <String>[];
-    final slotRanges = <(int, int)>[];
-    final params = <ExtractedParam>[];
-    var cursor = 0;
-
-    for (final rm in semanticMatches) {
-      if (rm.start > cursor) {
-        buffer.write(message.substring(cursor, rm.start));
+      final totalCounts = <String, int>{};
+      for (final rm in semanticMatches) {
+        totalCounts[rm.baseKey] = (totalCounts[rm.baseKey] ?? 0) + 1;
       }
-      final idx = (seenCounts[rm.baseKey] ?? 0) + 1;
-      seenCounts[rm.baseKey] = idx;
-      final slotKey = (totalCounts[rm.baseKey]! > 1) ? '${rm.baseKey}#$idx' : rm.baseKey;
-      final placeholder = '${rm.prefix}{$slotKey}';
-      final placeholderStart = buffer.length + rm.prefix.length;
-      buffer.write(placeholder);
-      final placeholderEnd = buffer.length;
 
-      slotKeys.add(slotKey);
-      slotRanges.add((placeholderStart, placeholderEnd));
-      params.add(ExtractedParam(slotKey, rm.value));
-      cursor = rm.end;
-    }
-    if (cursor < message.length) {
-      buffer.write(message.substring(cursor));
+      final seenCounts = <String, int>{};
+      final buffer = StringBuffer();
+      final slotKeys = <String>[];
+      final slotRanges = <(int, int)>[];
+      final params = <ExtractedParam>[];
+      var cursor = 0;
+
+      for (final rm in semanticMatches) {
+        if (rm.start > cursor) {
+          buffer.write(message.substring(cursor, rm.start));
+        }
+        final idx = (seenCounts[rm.baseKey] ?? 0) + 1;
+        seenCounts[rm.baseKey] = idx;
+        final slotKey = (totalCounts[rm.baseKey]! > 1) ? '${rm.baseKey}#$idx' : rm.baseKey;
+        final placeholder = '${rm.prefix}{$slotKey}';
+        final placeholderStart = buffer.length + rm.prefix.length;
+        buffer.write(placeholder);
+        final placeholderEnd = buffer.length;
+
+        slotKeys.add(slotKey);
+        slotRanges.add((placeholderStart, placeholderEnd));
+        params.add(ExtractedParam(slotKey, rm.value));
+        cursor = rm.end;
+      }
+      if (cursor < message.length) {
+        buffer.write(message.substring(cursor));
+      }
+
+      pattern = MessagePattern(
+        template: buffer.toString(),
+        slotKeys: List.unmodifiable(slotKeys),
+        slotRanges: List.unmodifiable(slotRanges),
+        params: List.unmodifiable(params),
+      );
     }
 
-    return MessagePattern(
-      template: buffer.toString(),
-      slotKeys: slotKeys,
-      slotRanges: slotRanges,
-      params: params,
-    );
+    if (_patternCache.length >= _patternCacheMaxEntries) {
+      _patternCache.remove(_patternCache.keys.first);
+    }
+    _patternCache[message] = pattern;
+    return pattern;
   }
 
   static List<_RawMatch> _applySemanticSlotNames(String message, List<_RawMatch> raw) {
@@ -1001,7 +1023,7 @@ class LogCompactor {
       }
     }
     if (value.startsWith('http://') || value.startsWith('https://')) {
-      final stripped = value.replaceFirst(RegExp(r'^https?://'), '');
+      final stripped = value.replaceFirst(_httpSchemeRegex, '');
       if (stripped.length > 34) {
         return '${stripped.substring(0, 26)}…${stripped.substring(stripped.length - 6)}';
       }
