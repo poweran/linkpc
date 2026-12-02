@@ -51,7 +51,7 @@ class _HomeScreenState extends State<HomeScreen>
   String _routingMode = AppConstants.routeModeSmart;
 
   static const int _maxMiniLogs = 100;
-  static const int _maxMiniAnimatedBatch = 8;
+  static const int _maxMiniAnimatedBatch = 16;
 
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
@@ -272,7 +272,9 @@ class _HomeScreenState extends State<HomeScreen>
             _applyLatestMiniLogs(animateNew: true);
           });
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _miniLogsAutoScroll.autoScroll) {
+            if (!mounted) return;
+            _newMiniLogIds.clear();
+            if (_miniLogsAutoScroll.autoScroll) {
               _miniLogsAutoScroll.scrollToTopSmoothly();
             }
           });
@@ -799,6 +801,11 @@ class _HomeScreenState extends State<HomeScreen>
       _recentLogs = List.of(VpnService.recentLogs);
       _applyLatestMiniLogs(animateNew: atTop);
     });
+    if (_newMiniLogIds.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _newMiniLogIds.clear();
+      });
+    }
   }
 
   void _refreshMiniLogsOnReturn() {
@@ -999,7 +1006,9 @@ class _HomeScreenState extends State<HomeScreen>
                 : Listener(
                     onPointerSignal: (event) {
                       if (event is PointerScrollEvent) {
-                        _miniLogsAutoScroll.onUserPointerScroll();
+                        _miniLogsAutoScroll.onUserPointerScroll(
+                          deltaDy: event.scrollDelta.dy,
+                        );
                       }
                     },
                     child: NotificationListener<ScrollNotification>(
