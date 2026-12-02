@@ -52,11 +52,14 @@ class _HomeScreenState extends State<HomeScreen>
 
   static const int _maxMiniLogs = 100;
   static const int _maxMiniAnimatedBatch = 16;
+  static const int _maxMiniQueuedReveal = 80;
+  static const int _keepMiniQueuedOnOverflow = 24;
 
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
   StreamSubscription<LogEntry>? _logsSub;
-  Timer? _logThrottleTimer;
+  Timer? _miniRevealTimer;
+  final List<LogEntry> _miniRevealQueue = [];
   List<LogEntry> _recentLogs = [];
   List<LogEntry> _miniLogs = [];
   List<LogGroup>? _cachedMiniGroups;
@@ -135,6 +138,9 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void didPushNext() {
     // Пользователь перешел на другой экран (Настройки, Логи, Импорт)
+    _miniRevealTimer?.cancel();
+    _miniRevealTimer = null;
+    _miniRevealQueue.clear();
     setState(() {
       _isRouteActive = false;
     });
@@ -263,22 +269,11 @@ class _HomeScreenState extends State<HomeScreen>
 
     _recentLogs = List.of(VpnService.recentLogs);
     _miniLogs = _takeLatestReversed(VpnService.logHistory);
-    _logsSub = VpnService.logsStream.listen((_) {
-      if (mounted && _isRouteActive && (_logThrottleTimer == null || !_logThrottleTimer!.isActive)) {
-        _logThrottleTimer = Timer(const Duration(milliseconds: 300), () {
-          if (!mounted || !_isRouteActive || !_miniLogsAutoScroll.autoScroll) return;
-          setState(() {
-            _recentLogs = List.of(VpnService.recentLogs);
-            _applyLatestMiniLogs(animateNew: true);
-          });
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            _newMiniLogIds.clear();
-            if (_miniLogsAutoScroll.autoScroll) {
-              _miniLogsAutoScroll.scrollToTopSmoothly();
-            }
-          });
-        });
+    _logsSub = VpnService.logsStream.listen((entry) {
+      if (!mounted || !_isRouteActive || !_miniLogsAutoScroll.autoScroll) return;
+      _miniRevealQueue.add(entry);
+      if (_miniRevealTimer == null || !_miniRevealTimer!.isActive) {
+        _revealNextMiniLog();
       }
     });
 
@@ -457,7 +452,7 @@ class _HomeScreenState extends State<HomeScreen>
     _statusSub?.cancel();
     _trafficSub?.cancel();
     _logsSub?.cancel();
-    _logThrottleTimer?.cancel();
+    _miniRevealTimer?.cancel();
     _stopPingTimer();
     _cancelAndCloseConnections();
     super.dispose();
@@ -809,8 +804,96 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  int _nextMiniRevealDelayMs(int remaining) {
+    if (remaining > 20) return 30;
+    if (remaining > 10) return 45;
+    if (remaining > 4) return 65;
+    return 85;
+  }
+
+  void _onMiniRevealTimerTick() {
+    _miniRevealTimer = null;
+    if (_miniRevealQueue.isNotEmpty) {
+      _revealNextMiniLog();
+    }
+  }
+
+  void _revealNextMiniLog() {
+    if (!mounted || !_isRouteActive || !_miniLogsAutoScroll.autoScroll) {
+      _miniRevealQueue.clear();
+      return;
+    }
+    if (_miniRevealQueue.isEmpty) return;
+
+    if (_miniRevealQueue.length > _maxMiniQueuedReveal) {
+      final overflowCount = _miniRevealQueue.length - _keepMiniQueuedOnOverflow;
+      final overflow = _miniRevealQueue.sublist(0, overflowCount);
+      _miniRevealQueue.removeRange(0, overflowCount);
+      setState(() {
+        for (final e in overflow) {
+          if (_miniLogs.isEmpty || e.id > _miniLogs.first.id) {
+            _miniLogs.insert(0, e);
+          }
+        }
+        if (_miniLogs.length > _maxMiniLogs) {
+          _miniLogs.removeRange(_maxMiniLogs, _miniLogs.length);
+        }
+        _cachedMiniGroups = null;
+        _singleMiniGroupCache.clear();
+      });
+    }
+
+    LogEntry? next;
+    while (_miniRevealQueue.isNotEmpty) {
+      final candidate = _miniRevealQueue.removeAt(0);
+      if (_miniLogs.isEmpty || candidate.id > _miniLogs.first.id) {
+        next = candidate;
+        break;
+      }
+    }
+    if (next == null) return;
+    final entry = next;
+
+    setState(() {
+      _recentLogs = List.of(VpnService.recentLogs);
+      _miniLogs.insert(0, entry);
+      if (_miniLogs.length > _maxMiniLogs) {
+        _miniLogs.removeRange(_maxMiniLogs, _miniLogs.length);
+      }
+      _cachedMiniGroups = null;
+      _singleMiniGroupCache.clear();
+
+      if (_miniGroupSimilar) {
+        final groups = _groupedMiniLogs();
+        if (groups.isNotEmpty &&
+            groups.first.count == 1 &&
+            groups.first.newest.id == entry.id) {
+          _newMiniLogIds.add(entry.id);
+        }
+      } else {
+        _newMiniLogIds.add(entry.id);
+      }
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _newMiniLogIds.clear();
+      if (_miniLogsAutoScroll.autoScroll) {
+        _miniLogsAutoScroll.scrollToTopSmoothly();
+      }
+    });
+
+    _miniRevealTimer = Timer(
+      Duration(milliseconds: _nextMiniRevealDelayMs(_miniRevealQueue.length)),
+      _onMiniRevealTimerTick,
+    );
+  }
+
   void _syncMiniLogsOnResume() {
     if (!mounted) return;
+    _miniRevealTimer?.cancel();
+    _miniRevealTimer = null;
+    _miniRevealQueue.clear();
     final sc = _miniLogsAutoScroll.scrollController;
     final atTop = sc.hasClients && sc.offset <= _miniLogsAutoScroll.topThreshold;
     setState(() {
@@ -825,6 +908,9 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _refreshMiniLogsOnReturn() {
+    _miniRevealTimer?.cancel();
+    _miniRevealTimer = null;
+    _miniRevealQueue.clear();
     final history = VpnService.logHistory;
     if (history.length < _miniLogs.length) {
       _miniLogsAutoScroll.autoScroll = true;

@@ -22,15 +22,16 @@ class LogsScreen extends StatefulWidget {
 
 class _LogsScreenState extends State<LogsScreen> {
   static const int _maxLogs = 1500;
-  static const int _maxAnimatedBatch = 20;
+  static const int _maxQueuedReveal = 120;
+  static const int _keepQueuedOnOverflow = 30;
   static final RegExp _slotRegex = RegExp(r'\{[a-zA-Z0-9_#]+\}');
 
   final List<LogEntry> _logs = [];
-  final List<LogEntry> _incomingBatch = [];
+  final List<LogEntry> _revealQueue = [];
   final List<LogEntry> _pausedLogs = [];
   final Set<int> _newEntryIds = {};
   final ValueNotifier<int> _pausedCountNotifier = ValueNotifier<int>(0);
-  Timer? _batchFlushTimer;
+  Timer? _revealTimer;
   StreamSubscription<LogEntry>? _logSub;
   late final LogAutoScrollController _autoScrollController;
   final TextEditingController _searchController = TextEditingController();
@@ -73,8 +74,19 @@ class _LogsScreenState extends State<LogsScreen> {
 
     _logSub = VpnService.logsStream.listen((entry) {
       if (!mounted) return;
-      _incomingBatch.add(entry);
-      _batchFlushTimer ??= Timer(const Duration(milliseconds: 150), _flushIncomingBatch);
+      if (!_autoScrollController.autoScroll) {
+        _pausedLogs.add(entry);
+        if (_pausedLogs.length > _maxLogs) {
+          _pausedLogs.removeRange(0, _pausedLogs.length - _maxLogs);
+        }
+        _pausedCountNotifier.value = _pausedLogs.length;
+        return;
+      }
+
+      _revealQueue.add(entry);
+      if (_revealTimer == null || !_revealTimer!.isActive) {
+        _revealNextFromQueue();
+      }
     });
   }
 
@@ -93,22 +105,91 @@ class _LogsScreenState extends State<LogsScreen> {
     }
   }
 
-  void _flushIncomingBatch() {
-    _batchFlushTimer = null;
-    if (!mounted || _incomingBatch.isEmpty) return;
+  bool _matchesActiveFilters(LogEntry entry) {
+    if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+      return false;
+    }
+    return entry.matches(
+      levels: _selectedLevels,
+      categories: _selectedCategories,
+      query: _searchQuery,
+    );
+  }
 
-    final batch = List<LogEntry>.from(_incomingBatch);
-    _incomingBatch.clear();
+  int _nextRevealDelayMs(int remaining) {
+    if (remaining > 20) return 30;
+    if (remaining > 10) return 45;
+    if (remaining > 4) return 65;
+    return 85;
+  }
 
-    if (_autoScrollController.autoScroll) {
-      final prevNewestId = _logs.isNotEmpty ? _logs.last.id : -1;
+  void _onRevealTimerTick() {
+    _revealTimer = null;
+    if (_revealQueue.isNotEmpty) {
+      _revealNextFromQueue();
+    }
+  }
+
+  void _revealNextFromQueue() {
+    if (!mounted || _revealQueue.isEmpty) return;
+
+    if (!_autoScrollController.autoScroll) {
+      _pausedLogs.addAll(_revealQueue);
+      _revealQueue.clear();
+      if (_pausedLogs.length > _maxLogs) {
+        _pausedLogs.removeRange(0, _pausedLogs.length - _maxLogs);
+      }
+      _pausedCountNotifier.value = _pausedLogs.length;
+      return;
+    }
+
+    if (_revealQueue.length > _maxQueuedReveal) {
+      final overflowCount = _revealQueue.length - _keepQueuedOnOverflow;
+      final overflow = _revealQueue.sublist(0, overflowCount);
+      _revealQueue.removeRange(0, overflowCount);
       setState(() {
-        _appendLogs(_logs, batch, animateMatches: !_groupSimilar);
+        _appendLogs(_logs, overflow);
         _invalidateDerivedLogsCache();
-        if (_groupSimilar) {
-          _markNewGroupedEntries(prevNewestId: prevNewestId);
-        }
       });
+    }
+
+    final skipped = <LogEntry>[];
+    LogEntry? nextMatch;
+    while (_revealQueue.isNotEmpty) {
+      final candidate = _revealQueue.removeAt(0);
+      if (_matchesActiveFilters(candidate)) {
+        nextMatch = candidate;
+        break;
+      }
+      skipped.add(candidate);
+    }
+
+    if (skipped.isEmpty && nextMatch == null) return;
+
+    setState(() {
+      if (skipped.isNotEmpty) {
+        _appendLogs(_logs, skipped);
+      }
+      if (nextMatch != null) {
+        _appendLogs(_logs, [nextMatch]);
+      }
+      _invalidateDerivedLogsCache();
+
+      if (nextMatch != null) {
+        if (_groupSimilar) {
+          final groups = _groupedLogs(_filteredLogs);
+          if (groups.isNotEmpty &&
+              groups.first.count == 1 &&
+              groups.first.newest.id == nextMatch.id) {
+            _newEntryIds.add(nextMatch.id);
+          }
+        } else {
+          _newEntryIds.add(nextMatch.id);
+        }
+      }
+    });
+
+    if (nextMatch != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _newEntryIds.clear();
@@ -116,14 +197,10 @@ class _LogsScreenState extends State<LogsScreen> {
           _autoScrollController.scrollToTopSmoothly();
         }
       });
-    } else {
-      // Keep the viewport anchored while the user reads older entries below
-      // without rebuilding the entire log list on every incoming batch.
-      _pausedLogs.addAll(batch);
-      if (_pausedLogs.length > _maxLogs) {
-        _pausedLogs.removeRange(0, _pausedLogs.length - _maxLogs);
-      }
-      _pausedCountNotifier.value = _pausedLogs.length;
+      _revealTimer = Timer(
+        Duration(milliseconds: _nextRevealDelayMs(_revealQueue.length)),
+        _onRevealTimerTick,
+      );
     }
   }
 
@@ -131,41 +208,28 @@ class _LogsScreenState extends State<LogsScreen> {
     if (_pausedLogs.isEmpty || !mounted) return;
     final atTop = _autoScrollController.scrollController.hasClients &&
         _autoScrollController.scrollController.offset <= _autoScrollController.topThreshold;
-    final prevNewestId = _logs.isNotEmpty ? _logs.last.id : -1;
-    setState(() {
-      _appendLogs(_logs, _pausedLogs, animateMatches: atTop && !_groupSimilar);
-      _pausedLogs.clear();
-      _pausedCountNotifier.value = 0;
-      _invalidateDerivedLogsCache();
-      if (atTop && _groupSimilar) {
-        _markNewGroupedEntries(prevNewestId: prevNewestId);
-      }
-    });
-    if (_newEntryIds.isNotEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _newEntryIds.clear();
-      });
-    }
-  }
+    final paused = List<LogEntry>.from(_pausedLogs);
+    _pausedLogs.clear();
+    _pausedCountNotifier.value = 0;
 
-  void _markNewGroupedEntries({required int prevNewestId}) {
-    final groups = _groupedLogs(_filteredLogs);
-    final newIds = <int>[];
-    for (final g in groups) {
-      if (g.newest.id <= prevNewestId) break;
-      newIds.add(g.newest.id);
-      if (newIds.length > _maxAnimatedBatch) break;
+    if (atTop && paused.length <= 16) {
+      _revealQueue.addAll(paused);
+      if (_revealTimer == null || !_revealTimer!.isActive) {
+        _revealNextFromQueue();
+      }
+      return;
     }
-    if (newIds.length <= _maxAnimatedBatch) {
-      _newEntryIds.addAll(newIds);
-    }
+
+    setState(() {
+      _appendLogs(_logs, paused);
+      _invalidateDerivedLogsCache();
+    });
   }
 
   void _appendLogs(
     List<LogEntry> target,
-    List<LogEntry> additions, {
-    required bool animateMatches,
-  }) {
+    List<LogEntry> additions,
+  ) {
     target.addAll(additions);
     if (target.length > _maxLogs) {
       final removeCount = target.length - _maxLogs;
@@ -173,25 +237,6 @@ class _LogsScreenState extends State<LogsScreen> {
         _singleGroupCache.remove(target[i].id);
       }
       target.removeRange(0, removeCount);
-    }
-
-    if (!animateMatches) return;
-
-    final matching = additions.where((entry) {
-      if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
-        return false;
-      }
-      return entry.matches(
-        levels: _selectedLevels,
-        categories: _selectedCategories,
-        query: _searchQuery,
-      );
-    }).toList();
-
-    if (matching.isNotEmpty && matching.length <= _maxAnimatedBatch) {
-      for (final entry in matching) {
-        _newEntryIds.add(entry.id);
-      }
     }
   }
 
@@ -223,7 +268,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
       if (prevCount > 0 && loaded.length > prevCount) {
         final addedCount = loaded.length - prevCount;
-        if (addedCount <= _maxAnimatedBatch) {
+        if (addedCount <= 12) {
           final newer = loaded.sublist(loaded.length - addedCount);
           for (final entry in newer) {
             _newEntryIds.add(entry.id);
@@ -660,12 +705,12 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _clearLogs() async {
     await VpnService.clearLogs();
     if (!mounted) return;
-    _batchFlushTimer?.cancel();
-    _batchFlushTimer = null;
+    _revealTimer?.cancel();
+    _revealTimer = null;
     _anchorRequestId++;
     setState(() {
       _logs.clear();
-      _incomingBatch.clear();
+      _revealQueue.clear();
       _pausedLogs.clear();
       _pausedCountNotifier.value = 0;
       _newEntryIds.clear();
@@ -715,7 +760,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
   @override
   void dispose() {
-    _batchFlushTimer?.cancel();
+    _revealTimer?.cancel();
     _logSub?.cancel();
     _autoScrollController.dispose();
     _pausedCountNotifier.dispose();
@@ -1380,12 +1425,15 @@ class _LogsScreenState extends State<LogsScreen> {
         const SizedBox(width: 6),
         Expanded(
           child: sameContextAsPrev
-              ? const Text(
-                  '↳',
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 10,
-                    color: AppColors.textMuted,
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 2.3),
+                  child: Text(
+                    '↳',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 10,
+                      color: AppColors.textMuted,
+                    ),
                   ),
                 )
               : Row(
