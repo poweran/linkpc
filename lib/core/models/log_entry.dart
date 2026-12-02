@@ -190,7 +190,10 @@ class LogEntry {
         timestamp = timestamp ?? DateTime.now(),
         fields = fields == null || fields.isEmpty ? const {} : Map.unmodifiable(fields);
 
-  String get formattedTime {
+  late final String formattedTime = _computeFormattedTime();
+  late final String shortTime = formattedTime.substring(0, 8);
+
+  String _computeFormattedTime() {
     final local = timestamp.toLocal();
     final h = local.hour.toString().padLeft(2, '0');
     final m = local.minute.toString().padLeft(2, '0');
@@ -198,8 +201,6 @@ class LogEntry {
     final ms = local.millisecond.toString().padLeft(3, '0');
     return '$h:$m:$s.$ms';
   }
-
-  String get shortTime => formattedTime.substring(0, 8);
 
   Map<String, dynamic> toJson() {
     return {

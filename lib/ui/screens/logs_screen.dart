@@ -23,6 +23,7 @@ class LogsScreen extends StatefulWidget {
 class _LogsScreenState extends State<LogsScreen> {
   static const int _maxLogs = 1500;
   static const int _maxAnimatedBatch = 8;
+  static final RegExp _slotRegex = RegExp(r'\{[a-zA-Z0-9_#]+\}');
 
   final List<LogEntry> _logs = [];
   final List<LogEntry> _incomingBatch = [];
@@ -730,6 +731,8 @@ class _LogsScreenState extends State<LogsScreen> {
                     : '${filtered.length} / ${_logs.length} ЗАПИСЕЙ$statusSuffix';
                 return Text(
                   countHeader,
+                  maxLines: 1,
+                  softWrap: false,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: AppColors.skyBlue,
@@ -873,6 +876,8 @@ class _LogsScreenState extends State<LogsScreen> {
                         key: _listViewportKey,
                         controller: _autoScrollController.scrollController,
                         padding: EdgeInsets.all(_compactMode ? 8 : 10),
+                        cacheExtent: 450,
+                        addAutomaticKeepAlives: false,
                         itemCount: itemCount,
                         itemBuilder: (context, index) {
                           final group = _groupSimilar
@@ -1196,7 +1201,8 @@ class _LogsScreenState extends State<LogsScreen> {
         group.diagnosticCommonFields.isNotEmpty ||
         (group.count > 1 && group.diagnosticVariedFields.isNotEmpty);
 
-    return InkWell(
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () {
         setState(() {
           if (_expandedKeys.remove(group.groupKey)) {
@@ -1209,7 +1215,6 @@ class _LogsScreenState extends State<LogsScreen> {
           }
         });
       },
-      borderRadius: BorderRadius.circular(6),
       child: Container(
         decoration: BoxDecoration(
           color: AppColors.voidDark,
@@ -1219,60 +1224,65 @@ class _LogsScreenState extends State<LogsScreen> {
             width: 1,
           ),
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(5),
-          child: Stack(
-            children: [
-              Positioned(
-                left: 0,
-                top: 0,
-                bottom: 0,
-                width: _compactMode ? 2.5 : 3,
-                child: ColoredBox(color: levelColor),
-              ),
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  (_compactMode ? 2.5 : 3) + (_compactMode ? 7 : 9),
-                  _compactMode ? 4 : 7,
-                  _compactMode ? 7 : 9,
-                  _compactMode ? 4 : 7,
+        child: Stack(
+          children: [
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: _compactMode ? 2.5 : 3,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: levelColor,
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(5),
+                    bottomLeft: Radius.circular(5),
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _buildCardHeader(
-                      group: group,
-                      timeLabel: timeLabel,
-                      levelColor: levelColor,
-                      categoryColor: categoryColor,
-                      component: component,
-                      sameContextAsPrev: sameContextAsPrev,
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                (_compactMode ? 2.5 : 3) + (_compactMode ? 7 : 9),
+                _compactMode ? 4 : 7,
+                _compactMode ? 7 : 9,
+                _compactMode ? 4 : 7,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildCardHeader(
+                    group: group,
+                    timeLabel: timeLabel,
+                    levelColor: levelColor,
+                    categoryColor: categoryColor,
+                    component: component,
+                    sameContextAsPrev: sameContextAsPrev,
+                  ),
+                  SizedBox(height: _compactMode ? 2.5 : 5),
+                  _buildMessageText(
+                    group.displayMessage,
+                    TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: _compactMode ? 10.5 : 11,
+                      color: group.level == LogLevel.error
+                          ? AppColors.error
+                          : AppColors.textPrimary,
+                      height: _compactMode ? 1.25 : 1.35,
                     ),
-                    SizedBox(height: _compactMode ? 2.5 : 5),
-                    _buildMessageText(
-                      group.displayMessage,
-                      TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: _compactMode ? 10.5 : 11,
-                        color: group.level == LogLevel.error
-                            ? AppColors.error
-                            : AppColors.textPrimary,
-                        height: _compactMode ? 1.25 : 1.35,
-                      ),
-                    ),
-                    if (hasPreview) ...[
-                      SizedBox(height: _compactMode ? 3 : 6),
-                      _buildGroupPreview(group),
-                    ],
-                    if (isExpanded) ...[
-                      const SizedBox(height: 8),
-                      _buildExpandedSection(group),
-                    ],
+                  ),
+                  if (hasPreview) ...[
+                    SizedBox(height: _compactMode ? 3 : 6),
+                    _buildGroupPreview(group),
                   ],
-                ),
+                  if (isExpanded) ...[
+                    const SizedBox(height: 8),
+                    _buildExpandedSection(group),
+                  ],
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -2141,9 +2151,9 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   Widget _buildConnPill(String connId) {
-    return InkWell(
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () => _showConnectionTraceSheet(connId),
-      borderRadius: BorderRadius.circular(3),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
         decoration: BoxDecoration(
@@ -2422,14 +2432,13 @@ class _LogsScreenState extends State<LogsScreen> {
       return _buildHighlightedText(text, baseStyle);
     }
 
-    final slotRegex = RegExp(r'\{[a-zA-Z0-9_#]+\}');
-    if (!slotRegex.hasMatch(text)) {
+    if (!_slotRegex.hasMatch(text)) {
       return Text(text, style: baseStyle);
     }
 
     final spans = <TextSpan>[];
     var cursor = 0;
-    for (final m in slotRegex.allMatches(text)) {
+    for (final m in _slotRegex.allMatches(text)) {
       if (m.start > cursor) {
         spans.add(TextSpan(text: text.substring(cursor, m.start)));
       }

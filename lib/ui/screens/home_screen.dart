@@ -146,6 +146,7 @@ class _HomeScreenState extends State<HomeScreen>
     // Пользователь вернулся на главный экран
     setState(() {
       _isRouteActive = true;
+      _traffic = VpnService.traffic;
     });
     _refreshMiniLogsOnReturn();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -257,15 +258,15 @@ class _HomeScreenState extends State<HomeScreen>
     });
 
     _trafficSub = VpnService.trafficStream.listen((traffic) {
-      if (mounted) setState(() => _traffic = traffic);
+      if (mounted && _isRouteActive) setState(() => _traffic = traffic);
     });
 
     _recentLogs = List.of(VpnService.recentLogs);
     _miniLogs = _takeLatestReversed(VpnService.logHistory);
     _logsSub = VpnService.logsStream.listen((_) {
-      if (mounted && (_logThrottleTimer == null || !_logThrottleTimer!.isActive)) {
+      if (mounted && _isRouteActive && (_logThrottleTimer == null || !_logThrottleTimer!.isActive)) {
         _logThrottleTimer = Timer(const Duration(milliseconds: 300), () {
-          if (!mounted || !_miniLogsAutoScroll.autoScroll) return;
+          if (!mounted || !_isRouteActive || !_miniLogsAutoScroll.autoScroll) return;
           setState(() {
             _recentLogs = List.of(VpnService.recentLogs);
             _applyLatestMiniLogs(animateNew: true);
