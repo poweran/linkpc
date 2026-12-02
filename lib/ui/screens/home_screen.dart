@@ -65,6 +65,7 @@ class _HomeScreenState extends State<HomeScreen>
   List<LogGroup>? _cachedMiniGroups;
   final Map<int, LogGroup> _singleMiniGroupCache = {};
   final Set<int> _newMiniLogIds = {};
+  final ValueNotifier<int> _miniLogsVersionNotifier = ValueNotifier<int>(0);
   late final LogAutoScrollController _miniLogsAutoScroll;
   bool _miniGroupSimilar = StorageService.getLogsGroupSimilar();
   bool _miniCompactMode = StorageService.getLogsCompactMode();
@@ -449,6 +450,7 @@ class _HomeScreenState extends State<HomeScreen>
     LinkpcApp.routeObserver.unsubscribe(this);
     _scrollController.dispose();
     _miniLogsAutoScroll.dispose();
+    _miniLogsVersionNotifier.dispose();
     _statusSub?.cancel();
     _trafficSub?.cancel();
     _logsSub?.cancel();
@@ -564,7 +566,10 @@ class _HomeScreenState extends State<HomeScreen>
                       const SizedBox(height: 14),
 
                       // Real-time Diagnostics & Console Preview Card
-                      _buildDiagnosticsCard(),
+                      ValueListenableBuilder<int>(
+                        valueListenable: _miniLogsVersionNotifier,
+                        builder: (context, _, __) => _buildDiagnosticsCard(),
+                      ),
 
                       const SizedBox(height: 14),
 
@@ -829,18 +834,17 @@ class _HomeScreenState extends State<HomeScreen>
       final overflowCount = _miniRevealQueue.length - _keepMiniQueuedOnOverflow;
       final overflow = _miniRevealQueue.sublist(0, overflowCount);
       _miniRevealQueue.removeRange(0, overflowCount);
-      setState(() {
-        for (final e in overflow) {
-          if (_miniLogs.isEmpty || e.id > _miniLogs.first.id) {
-            _miniLogs.insert(0, e);
-          }
+      for (final e in overflow) {
+        if (_miniLogs.isEmpty || e.id > _miniLogs.first.id) {
+          _miniLogs.insert(0, e);
         }
-        if (_miniLogs.length > _maxMiniLogs) {
-          _miniLogs.removeRange(_maxMiniLogs, _miniLogs.length);
-        }
-        _cachedMiniGroups = null;
-        _singleMiniGroupCache.clear();
-      });
+      }
+      if (_miniLogs.length > _maxMiniLogs) {
+        _miniLogs.removeRange(_maxMiniLogs, _miniLogs.length);
+      }
+      _cachedMiniGroups = null;
+      _singleMiniGroupCache.clear();
+      _miniLogsVersionNotifier.value++;
     }
 
     LogEntry? next;
@@ -854,26 +858,25 @@ class _HomeScreenState extends State<HomeScreen>
     if (next == null) return;
     final entry = next;
 
-    setState(() {
-      _recentLogs = List.of(VpnService.recentLogs);
-      _miniLogs.insert(0, entry);
-      if (_miniLogs.length > _maxMiniLogs) {
-        _miniLogs.removeRange(_maxMiniLogs, _miniLogs.length);
-      }
-      _cachedMiniGroups = null;
-      _singleMiniGroupCache.clear();
+    _recentLogs = List.of(VpnService.recentLogs);
+    _miniLogs.insert(0, entry);
+    if (_miniLogs.length > _maxMiniLogs) {
+      _miniLogs.removeRange(_maxMiniLogs, _miniLogs.length);
+    }
+    _cachedMiniGroups = null;
+    _singleMiniGroupCache.clear();
 
-      if (_miniGroupSimilar) {
-        final groups = _groupedMiniLogs();
-        if (groups.isNotEmpty &&
-            groups.first.count == 1 &&
-            groups.first.newest.id == entry.id) {
-          _newMiniLogIds.add(entry.id);
-        }
-      } else {
+    if (_miniGroupSimilar) {
+      final groups = _groupedMiniLogs();
+      if (groups.isNotEmpty &&
+          groups.first.count == 1 &&
+          groups.first.newest.id == entry.id) {
         _newMiniLogIds.add(entry.id);
       }
-    });
+    } else {
+      _newMiniLogIds.add(entry.id);
+    }
+    _miniLogsVersionNotifier.value++;
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -1309,7 +1312,25 @@ class _HomeScreenState extends State<HomeScreen>
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                if (!_miniCompactMode && topSummary != null)
+                if (_miniGroupSimilar && !_miniCompactMode)
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 240),
+                    curve: Curves.easeInOutSine,
+                    alignment: Alignment.topLeft,
+                    child: topSummary != null
+                        ? Text(
+                            '  ↳ $topSummary',
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 8.5,
+                              color: AppColors.cyberCyan,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          )
+                        : const SizedBox(width: double.infinity, height: 0),
+                  )
+                else if (!_miniCompactMode && topSummary != null)
                   Text(
                     '  ↳ $topSummary',
                     style: const TextStyle(

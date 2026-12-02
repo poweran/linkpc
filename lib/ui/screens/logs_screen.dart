@@ -31,6 +31,7 @@ class _LogsScreenState extends State<LogsScreen> {
   final List<LogEntry> _pausedLogs = [];
   final Set<int> _newEntryIds = {};
   final ValueNotifier<int> _pausedCountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _logsVersionNotifier = ValueNotifier<int>(0);
   Timer? _revealTimer;
   StreamSubscription<LogEntry>? _logSub;
   late final LogAutoScrollController _autoScrollController;
@@ -147,10 +148,9 @@ class _LogsScreenState extends State<LogsScreen> {
       final overflowCount = _revealQueue.length - _keepQueuedOnOverflow;
       final overflow = _revealQueue.sublist(0, overflowCount);
       _revealQueue.removeRange(0, overflowCount);
-      setState(() {
-        _appendLogs(_logs, overflow);
-        _invalidateDerivedLogsCache();
-      });
+      _appendLogs(_logs, overflow);
+      _invalidateDerivedLogsCache();
+      _logsVersionNotifier.value++;
     }
 
     final skipped = <LogEntry>[];
@@ -166,28 +166,12 @@ class _LogsScreenState extends State<LogsScreen> {
 
     if (skipped.isEmpty && nextMatch == null) return;
 
-    setState(() {
-      if (skipped.isNotEmpty) {
-        _appendLogs(_logs, skipped);
-      }
-      if (nextMatch != null) {
-        _appendLogs(_logs, [nextMatch]);
-      }
-      _invalidateDerivedLogsCache();
-
-      if (nextMatch != null) {
-        if (_groupSimilar) {
-          final groups = _groupedLogs(_filteredLogs);
-          if (groups.isNotEmpty &&
-              groups.first.count == 1 &&
-              groups.first.newest.id == nextMatch.id) {
-            _newEntryIds.add(nextMatch.id);
-          }
-        } else {
-          _newEntryIds.add(nextMatch.id);
-        }
-      }
-    });
+    final additions = <LogEntry>[
+      ...skipped,
+      if (nextMatch != null) nextMatch,
+    ];
+    _appendLogsIncremental(additions, newMatch: nextMatch);
+    _logsVersionNotifier.value++;
 
     if (nextMatch != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -201,6 +185,119 @@ class _LogsScreenState extends State<LogsScreen> {
         Duration(milliseconds: _nextRevealDelayMs(_revealQueue.length)),
         _onRevealTimerTick,
       );
+    }
+  }
+
+  void _appendLogsIncremental(
+    List<LogEntry> additions, {
+    LogEntry? newMatch,
+  }) {
+    final prevLen = _logs.length;
+    _logs.addAll(additions);
+    var overflowed = false;
+    if (_logs.length > _maxLogs) {
+      overflowed = true;
+      final removeCount = _logs.length - _maxLogs;
+      for (int i = 0; i < removeCount; i++) {
+        _singleGroupCache.remove(_logs[i].id);
+      }
+      _logs.removeRange(0, removeCount);
+    }
+
+    if (overflowed || prevLen == 0) {
+      _invalidateDerivedLogsCache();
+      if (newMatch != null) {
+        if (_groupSimilar) {
+          final groups = _groupedLogs(_filteredLogs);
+          if (groups.isNotEmpty &&
+              groups.first.count == 1 &&
+              groups.first.newest.id == newMatch.id) {
+            _newEntryIds.add(newMatch.id);
+          }
+        } else {
+          _newEntryIds.add(newMatch.id);
+        }
+      }
+      return;
+    }
+
+    final trimmedQuery = _searchQuery.trim();
+    if (_cachedLevelCounts != null) {
+      for (final entry in additions) {
+        if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+          continue;
+        }
+        if (_selectedCategories.isNotEmpty &&
+            !_selectedCategories.contains(entry.category)) {
+          continue;
+        }
+        if (trimmedQuery.isNotEmpty && !entry.matches(query: _searchQuery)) {
+          continue;
+        }
+        _cachedLevelCounts![entry.level] =
+            (_cachedLevelCounts![entry.level] ?? 0) + 1;
+      }
+    }
+
+    if (_cachedCategoryCounts != null) {
+      for (final entry in additions) {
+        if (_connFilter != null && entry.fields['conn']?.toString() != _connFilter) {
+          continue;
+        }
+        if (_selectedLevels.isNotEmpty &&
+            !_selectedLevels.contains(entry.level)) {
+          continue;
+        }
+        if (trimmedQuery.isNotEmpty && !entry.matches(query: _searchQuery)) {
+          continue;
+        }
+        _cachedCategoryCounts![entry.category] =
+            (_cachedCategoryCounts![entry.category] ?? 0) + 1;
+      }
+    }
+
+    if (newMatch != null) {
+      _cachedFilteredLogs?.insert(0, newMatch);
+      if (_groupSimilar) {
+        if (_cachedGroups != null) {
+          if (_cachedGroups!.isEmpty) {
+            final created = LogCompactor.groupEntries(
+              [newMatch],
+              maxBurstGap: const Duration(seconds: 4),
+              maxInterveningBuckets: 0,
+            );
+            _cachedGroups!.addAll(created);
+            _newEntryIds.add(newMatch.id);
+          } else {
+            final first = _cachedGroups!.first;
+            final probe = LogCompactor.groupEntries(
+              [newMatch, first.newest],
+              maxBurstGap: const Duration(seconds: 4),
+              maxInterveningBuckets: 0,
+            );
+            if (probe.length == 1) {
+              final merged = LogCompactor.groupEntries(
+                [newMatch, ...first.entries],
+                maxBurstGap: const Duration(seconds: 4),
+                maxInterveningBuckets: 0,
+              );
+              _cachedGroups![0] = merged.first;
+            } else {
+              _cachedGroups!.insert(0, probe.first);
+              _newEntryIds.add(newMatch.id);
+            }
+          }
+        } else {
+          final groups = _groupedLogs(_filteredLogs);
+          if (groups.isNotEmpty &&
+              groups.first.count == 1 &&
+              groups.first.newest.id == newMatch.id) {
+            _newEntryIds.add(newMatch.id);
+          }
+        }
+      } else {
+        _newEntryIds.add(newMatch.id);
+      }
     }
   }
 
@@ -764,18 +861,13 @@ class _LogsScreenState extends State<LogsScreen> {
     _logSub?.cancel();
     _autoScrollController.dispose();
     _pausedCountNotifier.dispose();
+    _logsVersionNotifier.dispose();
     _searchController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final filtered = _filteredLogs;
-    final groups = _groupedLogs(filtered);
-    final itemCount = _groupSimilar ? groups.length : filtered.length;
-    final levelCounts = _levelCounts;
-    final categoryCounts = _categoryCounts;
-
     return Scaffold(
       backgroundColor: AppColors.voidBlack,
       appBar: AppBar(
@@ -798,8 +890,11 @@ class _LogsScreenState extends State<LogsScreen> {
               animation: Listenable.merge([
                 _autoScrollController.autoScrollNotifier,
                 _pausedCountNotifier,
+                _logsVersionNotifier,
               ]),
               builder: (context, _) {
+                final filtered = _filteredLogs;
+                final groups = _groupedLogs(filtered);
                 final isAutoScroll = _autoScrollController.autoScroll;
                 final pausedCount = _pausedCountNotifier.value;
                 final statusSuffix = isAutoScroll
@@ -886,7 +981,7 @@ class _LogsScreenState extends State<LogsScreen> {
       ),
       body: Column(
         children: [
-          _buildSearchAndFilters(levelCounts, categoryCounts),
+          _buildSearchAndFilters(),
           InkWell(
             onTap: (_logFilePath != null && _logFilePath!.isNotEmpty)
                 ? () {
@@ -928,71 +1023,80 @@ class _LogsScreenState extends State<LogsScreen> {
           ),
           const Divider(height: 1, color: AppColors.border),
           Expanded(
-            child: Container(
-              color: AppColors.voidBlack,
-              child: itemCount == 0
-                  ? _buildEmptyState()
-                  : Listener(
-                      onPointerSignal: (event) {
-                        if (event is PointerScrollEvent) {
-                          _autoScrollController.onUserPointerScroll(
-                            deltaDy: event.scrollDelta.dy,
-                          );
-                        }
-                      },
-                      child: NotificationListener<ScrollNotification>(
-                        onNotification: (notification) {
-                          if (notification is ScrollStartNotification &&
-                              notification.dragDetails != null) {
-                            _autoScrollController.onUserDragStart();
-                          } else if (notification is ScrollUpdateNotification &&
-                              notification.dragDetails == null) {
-                            _autoScrollController.onUserDragEnd();
-                          } else if (notification is ScrollEndNotification) {
-                            _autoScrollController.onUserDragEnd();
-                          }
-                          return false;
-                        },
-                        child: ListView.builder(
-                        key: _listViewportKey,
-                        controller: _autoScrollController.scrollController,
-                        padding: EdgeInsets.all(_compactMode ? 8 : 10),
-                        cacheExtent: 450,
-                        addAutomaticKeepAlives: false,
-                        itemCount: itemCount,
-                        itemBuilder: (context, index) {
-                          final group = _groupSimilar
-                              ? groups[index]
-                              : _singleEntryGroup(filtered[index]);
-                          final prevGroup = index > 0
-                              ? (_groupSimilar ? groups[index - 1] : _singleEntryGroup(filtered[index - 1]))
-                              : null;
-                          final isLast = index == itemCount - 1;
-                          final gap = _compactMode ? 3.0 : 6.0;
-                          final itemKeyStr = _groupSimilar
-                              ? 'group_${group.groupKey}'
-                              : 'log_${group.newest.id}';
+            child: ValueListenableBuilder<int>(
+              valueListenable: _logsVersionNotifier,
+              builder: (context, _, __) {
+                final filtered = _filteredLogs;
+                final groups = _groupedLogs(filtered);
+                final itemCount = _groupSimilar ? groups.length : filtered.length;
 
-                          return _MountedLogItem(
-                            key: ValueKey('mounted_$itemKeyStr'),
-                            itemKey: itemKeyStr,
-                            group: group,
-                            index: index,
-                            registry: _mountedItems,
-                            child: SmoothLogReveal(
-                              key: ValueKey(itemKeyStr),
-                              animate: _newEntryIds.contains(group.newest.id),
-                              onRevealStarted: () => _newEntryIds.remove(group.newest.id),
-                              child: Padding(
-                                padding: EdgeInsets.only(bottom: isLast ? 0 : gap),
-                                child: _buildLogGroupCard(group, prevGroup),
-                              ),
+                return Container(
+                  color: AppColors.voidBlack,
+                  child: itemCount == 0
+                      ? _buildEmptyState()
+                      : Listener(
+                          onPointerSignal: (event) {
+                            if (event is PointerScrollEvent) {
+                              _autoScrollController.onUserPointerScroll(
+                                deltaDy: event.scrollDelta.dy,
+                              );
+                            }
+                          },
+                          child: NotificationListener<ScrollNotification>(
+                            onNotification: (notification) {
+                              if (notification is ScrollStartNotification &&
+                                  notification.dragDetails != null) {
+                                _autoScrollController.onUserDragStart();
+                              } else if (notification is ScrollUpdateNotification &&
+                                  notification.dragDetails == null) {
+                                _autoScrollController.onUserDragEnd();
+                              } else if (notification is ScrollEndNotification) {
+                                _autoScrollController.onUserDragEnd();
+                              }
+                              return false;
+                            },
+                            child: ListView.builder(
+                              key: _listViewportKey,
+                              controller: _autoScrollController.scrollController,
+                              padding: EdgeInsets.all(_compactMode ? 8 : 10),
+                              cacheExtent: 450,
+                              addAutomaticKeepAlives: false,
+                              itemCount: itemCount,
+                              itemBuilder: (context, index) {
+                                final group = _groupSimilar
+                                    ? groups[index]
+                                    : _singleEntryGroup(filtered[index]);
+                                final prevGroup = index > 0
+                                    ? (_groupSimilar ? groups[index - 1] : _singleEntryGroup(filtered[index - 1]))
+                                    : null;
+                                final isLast = index == itemCount - 1;
+                                final gap = _compactMode ? 3.0 : 6.0;
+                                final itemKeyStr = _groupSimilar
+                                    ? 'group_${group.groupKey}'
+                                    : 'log_${group.newest.id}';
+
+                                return _MountedLogItem(
+                                  key: ValueKey('mounted_$itemKeyStr'),
+                                  itemKey: itemKeyStr,
+                                  group: group,
+                                  index: index,
+                                  registry: _mountedItems,
+                                  child: SmoothLogReveal(
+                                    key: ValueKey(itemKeyStr),
+                                    animate: _newEntryIds.contains(group.newest.id),
+                                    onRevealStarted: () => _newEntryIds.remove(group.newest.id),
+                                    child: Padding(
+                                      padding: EdgeInsets.only(bottom: isLast ? 0 : gap),
+                                      child: _buildLogGroupCard(group, prevGroup),
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
-                          );
-                        },
-                      ),
-                    ),
-                    ),
+                          ),
+                        ),
+                );
+              },
             ),
           ),
         ],
@@ -1000,10 +1104,7 @@ class _LogsScreenState extends State<LogsScreen> {
     );
   }
 
-  Widget _buildSearchAndFilters(
-    Map<LogLevel, int> levelCounts,
-    Map<LogCategory, int> categoryCounts,
-  ) {
+  Widget _buildSearchAndFilters() {
     return Container(
       color: AppColors.voidDark,
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
@@ -1078,64 +1179,76 @@ class _LogsScreenState extends State<LogsScreen> {
             ],
           ),
           const SizedBox(height: 8),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _buildFilterChip(
-                  label: 'ВСЕ УРОВНИ',
-                  isSelected: _selectedLevels.isEmpty,
-                  color: AppColors.cyberCyan,
-                  onTap: () => _updateFilter(() => _selectedLevels.clear()),
-                ),
-                const SizedBox(width: 6),
-                for (final level in [LogLevel.error, LogLevel.warn, LogLevel.info, LogLevel.debug]) ...[
-                  _buildFilterChip(
-                    label: '${level.label} (${levelCounts[level] ?? 0})',
-                    isSelected: _selectedLevels.contains(level),
-                    color: _levelColor(level),
-                    onTap: () {
-                      _updateFilter(() {
-                        if (!_selectedLevels.remove(level)) {
-                          _selectedLevels.add(level);
-                        }
-                      });
-                    },
+          ValueListenableBuilder<int>(
+            valueListenable: _logsVersionNotifier,
+            builder: (context, _, __) {
+              final levelCounts = _levelCounts;
+              final categoryCounts = _categoryCounts;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _buildFilterChip(
+                          label: 'ВСЕ УРОВНИ',
+                          isSelected: _selectedLevels.isEmpty,
+                          color: AppColors.cyberCyan,
+                          onTap: () => _updateFilter(() => _selectedLevels.clear()),
+                        ),
+                        const SizedBox(width: 6),
+                        for (final level in [LogLevel.error, LogLevel.warn, LogLevel.info, LogLevel.debug]) ...[
+                          _buildFilterChip(
+                            label: '${level.label} (${levelCounts[level] ?? 0})',
+                            isSelected: _selectedLevels.contains(level),
+                            color: _levelColor(level),
+                            onTap: () {
+                              _updateFilter(() {
+                                if (!_selectedLevels.remove(level)) {
+                                  _selectedLevels.add(level);
+                                }
+                              });
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                      ],
+                    ),
                   ),
-                  const SizedBox(width: 6),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 6),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _buildFilterChip(
-                  label: 'ВСЕ ИСТОЧНИКИ',
-                  isSelected: _selectedCategories.isEmpty,
-                  color: AppColors.skyBlue,
-                  onTap: () => _updateFilter(() => _selectedCategories.clear()),
-                ),
-                const SizedBox(width: 6),
-                for (final cat in LogCategory.values) ...[
-                  _buildFilterChip(
-                    label: '${cat.label} (${categoryCounts[cat] ?? 0})',
-                    isSelected: _selectedCategories.contains(cat),
-                    color: _categoryColor(cat),
-                    onTap: () {
-                      _updateFilter(() {
-                        if (!_selectedCategories.remove(cat)) {
-                          _selectedCategories.add(cat);
-                        }
-                      });
-                    },
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _buildFilterChip(
+                          label: 'ВСЕ ИСТОЧНИКИ',
+                          isSelected: _selectedCategories.isEmpty,
+                          color: AppColors.skyBlue,
+                          onTap: () => _updateFilter(() => _selectedCategories.clear()),
+                        ),
+                        const SizedBox(width: 6),
+                        for (final cat in LogCategory.values) ...[
+                          _buildFilterChip(
+                            label: '${cat.label} (${categoryCounts[cat] ?? 0})',
+                            isSelected: _selectedCategories.contains(cat),
+                            color: _categoryColor(cat),
+                            onTap: () {
+                              _updateFilter(() {
+                                if (!_selectedCategories.remove(cat)) {
+                                  _selectedCategories.add(cat);
+                                }
+                              });
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                      ],
+                    ),
                   ),
-                  const SizedBox(width: 6),
                 ],
-              ],
-            ),
+              );
+            },
           ),
           const SizedBox(height: 6),
           SingleChildScrollView(

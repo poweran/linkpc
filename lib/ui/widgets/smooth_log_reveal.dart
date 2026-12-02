@@ -330,8 +330,8 @@ class SmoothLogReveal extends StatefulWidget {
   const SmoothLogReveal({
     super.key,
     required this.animate,
-    this.duration = const Duration(milliseconds: 340),
-    this.curve = Curves.easeOutSine,
+    this.duration = const Duration(milliseconds: 280),
+    this.curve = Curves.easeInOutSine,
     this.onRevealStarted,
     required this.child,
   });
@@ -367,7 +367,7 @@ class _SmoothLogRevealState extends State<SmoothLogReveal>
       );
       _opacityAnimation = CurvedAnimation(
         parent: controller,
-        curve: const Interval(0.0, 0.75, curve: Curves.easeOut),
+        curve: const Interval(0.0, 0.85, curve: Curves.easeOut),
       );
       // Mark as started immediately so recycling/rebuilding never replays it.
       widget.onRevealStarted?.call();
