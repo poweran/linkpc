@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import '../../core/constants/app_colors.dart';
-import '../../core/constants/app_constants.dart';
 import '../../core/models/log_entry.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/vpn_service.dart';
@@ -47,7 +46,6 @@ class _LogsScreenState extends State<LogsScreen> {
   final Set<LogCategory> _selectedCategories = {};
   String _searchQuery = '';
   String? _connFilter;
-  String? _logFilePath;
   final Set<String> _expandedKeys = {};
   final Set<String> _expandedFullGroupKeys = {};
   final Map<String, int> _expandedTabByGroup = {};
@@ -362,13 +360,9 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _loadNativeData() async {
     final prevCount = _logs.length;
     final nativeLogs = await VpnService.getNativeLogs();
-    final path = await VpnService.getNativeLogFilePath();
     if (!mounted) return;
 
     if (!_autoScrollController.autoScroll && prevCount > 0) {
-      setState(() {
-        _logFilePath = path;
-      });
       return;
     }
 
@@ -377,7 +371,6 @@ class _LogsScreenState extends State<LogsScreen> {
         : (VpnService.logHistory.isNotEmpty ? VpnService.logHistory : const <LogEntry>[]);
 
     setState(() {
-      _logFilePath = path;
       _logs.clear();
       _logs.addAll(loaded);
       if (_logs.length > _maxLogs) {
@@ -880,6 +873,34 @@ class _LogsScreenState extends State<LogsScreen> {
     }
   }
 
+  IconData _levelIcon(LogLevel level) {
+    switch (level) {
+      case LogLevel.error:
+        return Icons.error_outline_rounded;
+      case LogLevel.warn:
+        return Icons.warning_amber_rounded;
+      case LogLevel.debug:
+        return Icons.bug_report_outlined;
+      case LogLevel.info:
+        return Icons.info_outline_rounded;
+    }
+  }
+
+  IconData _categoryIcon(LogCategory category) {
+    switch (category) {
+      case LogCategory.core:
+        return Icons.memory_rounded;
+      case LogCategory.network:
+        return Icons.lan_outlined;
+      case LogCategory.service:
+        return Icons.miscellaneous_services_rounded;
+      case LogCategory.telemetry:
+        return Icons.speed_rounded;
+      case LogCategory.system:
+        return Icons.settings_outlined;
+    }
+  }
+
   @override
   void dispose() {
     _revealTimer?.cancel();
@@ -1007,45 +1028,6 @@ class _LogsScreenState extends State<LogsScreen> {
       body: Column(
         children: [
           _buildSearchAndFilters(),
-          InkWell(
-            onTap: (_logFilePath != null && _logFilePath!.isNotEmpty)
-                ? () {
-                    Clipboard.setData(ClipboardData(text: _logFilePath!));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Путь к файлу логов скопирован'),
-                        backgroundColor: AppColors.cyberCyan,
-                      ),
-                    );
-                  }
-                : null,
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              color: AppColors.voidDark,
-              child: Row(
-                children: [
-                  const Icon(Icons.terminal_rounded, size: 12, color: AppColors.textMuted),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      (_logFilePath != null && _logFilePath!.isNotEmpty)
-                          ? '${AppConstants.displayVersion} • libbox/XHTTP • $_logFilePath'
-                          : '${AppConstants.displayVersion} • sing-box (libbox) • XHTTP',
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 9.5,
-                        color: AppColors.textMuted,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (_logFilePath != null && _logFilePath!.isNotEmpty)
-                    const Icon(Icons.content_copy, size: 11, color: AppColors.textMuted),
-                ],
-              ),
-            ),
-          ),
           const Divider(height: 1, color: AppColors.border),
           Expanded(
             child: ValueListenableBuilder<int>(
@@ -1217,17 +1199,17 @@ class _LogsScreenState extends State<LogsScreen> {
                     child: Row(
                       children: [
                         _buildFilterChip(
-                          label: 'ВСЕ УРОВНИ',
+                          icon: Icons.layers_rounded,
+                          tooltip: 'Все уровни',
                           isSelected: _selectedLevels.isEmpty,
-                          color: AppColors.cyberCyan,
                           onTap: () => _updateFilter(() => _selectedLevels.clear()),
                         ),
                         const SizedBox(width: 6),
                         for (final level in [LogLevel.error, LogLevel.warn, LogLevel.info, LogLevel.debug]) ...[
                           _buildFilterChip(
-                            label: '${level.label} (${levelCounts[level] ?? 0})',
+                            icon: _levelIcon(level),
+                            tooltip: '${level.label} (${levelCounts[level] ?? 0})',
                             isSelected: _selectedLevels.contains(level),
-                            color: _levelColor(level),
                             onTap: () {
                               _updateFilter(() {
                                 if (!_selectedLevels.remove(level)) {
@@ -1247,17 +1229,17 @@ class _LogsScreenState extends State<LogsScreen> {
                     child: Row(
                       children: [
                         _buildFilterChip(
-                          label: 'ВСЕ ИСТОЧНИКИ',
+                          icon: Icons.apps_rounded,
+                          tooltip: 'Все источники',
                           isSelected: _selectedCategories.isEmpty,
-                          color: AppColors.skyBlue,
                           onTap: () => _updateFilter(() => _selectedCategories.clear()),
                         ),
                         const SizedBox(width: 6),
                         for (final cat in LogCategory.values) ...[
                           _buildFilterChip(
-                            label: '${cat.label} (${categoryCounts[cat] ?? 0})',
+                            icon: _categoryIcon(cat),
+                            tooltip: '${cat.label} (${categoryCounts[cat] ?? 0})',
                             isSelected: _selectedCategories.contains(cat),
-                            color: _categoryColor(cat),
                             onTap: () {
                               _updateFilter(() {
                                 if (!_selectedCategories.remove(cat)) {
@@ -1373,31 +1355,33 @@ class _LogsScreenState extends State<LogsScreen> {
   }
 
   Widget _buildFilterChip({
-    required String label,
+    required IconData icon,
+    required String tooltip,
     required bool isSelected,
-    required Color color,
     required VoidCallback onTap,
   }) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(4),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: BoxDecoration(
-          color: isSelected ? color.withOpacity(0.16) : AppColors.voidBlack,
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(
-            color: isSelected ? color : AppColors.border,
-            width: 1,
+    final iconColor = isSelected ? AppColors.textPrimary : AppColors.textMuted;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(4),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          decoration: BoxDecoration(
+            color: isSelected
+                ? AppColors.textPrimary.withOpacity(0.14)
+                : AppColors.voidBlack,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(
+              color: isSelected ? AppColors.textSecondary : AppColors.border,
+              width: 1,
+            ),
           ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontFamily: 'monospace',
-            fontSize: 10,
-            fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-            color: isSelected ? color : AppColors.textMuted,
+          child: Icon(
+            icon,
+            size: 15,
+            color: iconColor,
           ),
         ),
       ),
