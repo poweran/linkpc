@@ -1263,9 +1263,11 @@ class _LogsScreenState extends State<LogsScreen> {
             child: Row(
               children: [
                 LogToggleSwitch(
-                  label: 'ГРУППИРОВКА',
+                  icon: Icons.dynamic_feed_rounded,
+                  tooltip: 'Группировка',
                   value: _groupSimilar,
-                  activeColor: AppColors.neonEmerald,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   onChanged: (val) {
                     _updateViewMode(() {
                       _groupSimilar = val;
@@ -1277,9 +1279,11 @@ class _LogsScreenState extends State<LogsScreen> {
                 ),
                 const SizedBox(width: 6),
                 LogToggleSwitch(
-                  label: 'ТАЙМЛАЙН',
+                  icon: Icons.timeline_rounded,
+                  tooltip: 'Таймлайн',
                   value: _groupTimeline,
-                  activeColor: AppColors.skyBlue,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   enabled: _groupSimilar,
                   onChanged: (val) {
                     _updateViewMode(() {
@@ -1292,9 +1296,11 @@ class _LogsScreenState extends State<LogsScreen> {
                 ),
                 const SizedBox(width: 6),
                 LogToggleSwitch(
-                  label: 'КОМПАКТНЫЙ ВИД',
+                  icon: Icons.density_small_rounded,
+                  tooltip: 'Компактный вид',
                   value: _compactMode,
-                  activeColor: AppColors.cyberCyan,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   onChanged: (val) {
                     _updateViewMode(() => _compactMode = val);
                     StorageService.setLogsCompactMode(val);
@@ -1302,9 +1308,11 @@ class _LogsScreenState extends State<LogsScreen> {
                 ),
                 const SizedBox(width: 6),
                 LogToggleSwitch(
-                  label: 'СЖАТИЕ ПОВТОРОВ',
+                  icon: Icons.compress_rounded,
+                  tooltip: 'Сжатие повторов',
                   value: _foldContext,
-                  activeColor: AppColors.hologramPurple,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   onChanged: (val) {
                     _updateViewMode(() => _foldContext = val);
                     StorageService.setLogsFoldContext(val);
