@@ -73,11 +73,11 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val KEY_LAST_CONFIG = "last_config"
         private const val KEY_LAST_ROUTING_MODE = "last_routing_mode"
 
-        private const val GRAPH_HISTORY_SIZE = 56
+        private const val GRAPH_HISTORY_SIZE = 40
         private const val GRAPH_WIDTH_PX = 360
         private const val GRAPH_HEIGHT_PX = 72
         private const val GRAPH_MIN_SCALE_BPS = 32_000.0 // 256 Кбит/с minimum vertical scale
-        private const val NOTIF_UPDATE_INTERVAL_MS = 800L
+        private const val NOTIF_UPDATE_INTERVAL_MS = 900L
 
         @Volatile
         var isRunning = false
@@ -1262,7 +1262,8 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         val nowMs = SystemClock.elapsedRealtime()
         val prevSampleTime = lastNotifSampleTimeMs
-        if (prevSampleTime > 0L && nowMs - prevSampleTime < 350L) {
+        // Align sampling and graph shift 1:1 with the notification update tick (~1s on 500ms source)
+        if (prevSampleTime > 0L && nowMs - prevSampleTime < NOTIF_UPDATE_INTERVAL_MS) {
             return
         }
 
@@ -1290,16 +1291,16 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lastNotifTotalUp = totalUp
 
         smoothedDownBps = if (sampleDownBps > 0.0) {
-            if (smoothedDownBps > 0.0) smoothedDownBps * 0.45 + sampleDownBps * 0.55 else sampleDownBps
+            if (smoothedDownBps > 0.0) smoothedDownBps * 0.25 + sampleDownBps * 0.75 else sampleDownBps
         } else {
-            val decayed = smoothedDownBps * 0.50
+            val decayed = smoothedDownBps * 0.35
             if (decayed < 64.0) 0.0 else decayed
         }
 
         smoothedUpBps = if (sampleUpBps > 0.0) {
-            if (smoothedUpBps > 0.0) smoothedUpBps * 0.45 + sampleUpBps * 0.55 else sampleUpBps
+            if (smoothedUpBps > 0.0) smoothedUpBps * 0.25 + sampleUpBps * 0.75 else sampleUpBps
         } else {
-            val decayed = smoothedUpBps * 0.50
+            val decayed = smoothedUpBps * 0.35
             if (decayed < 64.0) 0.0 else decayed
         }
 
@@ -1325,17 +1326,12 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             return
         }
 
-        val lastUpdate = lastNotifUpdateTimeMs
-        if (lastUpdate != 0L && nowMs - lastUpdate < NOTIF_UPDATE_INTERVAL_MS) {
-            return
-        }
-
         val totalSum = totalDown + totalUp
         val hasChanged = downBps > 0L || upBps > 0L ||
             hasNonZeroHistory ||
             lastDisplayedDownBps != downBps || lastDisplayedUpBps != upBps ||
             totalSum != lastDisplayedTotalSum
-        if (!hasChanged && lastUpdate != 0L) {
+        if (!hasChanged && lastNotifUpdateTimeMs != 0L) {
             return
         }
 
