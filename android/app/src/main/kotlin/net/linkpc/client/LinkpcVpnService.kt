@@ -7,6 +7,14 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -21,6 +29,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.*
 import java.io.File
@@ -64,6 +73,11 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val KEY_LAST_CONFIG = "last_config"
         private const val KEY_LAST_ROUTING_MODE = "last_routing_mode"
 
+        private const val GRAPH_HISTORY_SIZE = 44
+        private const val GRAPH_WIDTH_PX = 440
+        private const val GRAPH_HEIGHT_PX = 88
+        private const val GRAPH_MIN_SCALE_BPS = 32_000.0 // 256 Кбит/с minimum vertical scale
+
         @Volatile
         var isRunning = false
             private set
@@ -86,6 +100,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val notificationLock = Any()
+    private val graphLock = Any()
     private var vpnInterface: ParcelFileDescriptor? = null
     private var commandServer: CommandServer? = null
     private var commandClient: CommandClient? = null
@@ -93,6 +108,67 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var connectivityManager: ConnectivityManager? = null
     private var powerManager: PowerManager? = null
     private var networkHandlerThread: android.os.HandlerThread? = null
+
+    private val rxHistory = LongArray(GRAPH_HISTORY_SIZE)
+    private val txHistory = LongArray(GRAPH_HISTORY_SIZE)
+    private var historyHead = 0
+    private var graphBitmap: Bitmap? = null
+    private var graphCanvas: Canvas? = null
+
+    private val graphBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#070B14")
+        style = Paint.Style.FILL
+    }
+    private val graphBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1B283F")
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
+    private val graphGridPaint = Paint().apply {
+        color = Color.parseColor("#2E1B283F")
+        strokeWidth = 1.0f
+    }
+    private val graphRxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#00F0FF")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val graphTxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#00FF88")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.1f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val graphRxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        shader = LinearGradient(
+            0f, 0f, 0f, GRAPH_HEIGHT_PX.toFloat(),
+            Color.parseColor("#5500F0FF"),
+            Color.parseColor("#0000F0FF"),
+            Shader.TileMode.CLAMP
+        )
+    }
+    private val graphTxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        shader = LinearGradient(
+            0f, 0f, 0f, GRAPH_HEIGHT_PX.toFloat(),
+            Color.parseColor("#4000FF88"),
+            Color.parseColor("#0000FF88"),
+            Shader.TileMode.CLAMP
+        )
+    }
+    private val graphDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val graphClipPath = Path()
+    private val graphRxPath = Path()
+    private val graphRxFillPath = Path()
+    private val graphTxPath = Path()
+    private val graphTxFillPath = Path()
+    private val graphRect = RectF(0.75f, 0.75f, GRAPH_WIDTH_PX - 0.75f, GRAPH_HEIGHT_PX - 0.75f)
 
     @Volatile
     private var activeConfig: String? = null
@@ -106,6 +182,10 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var lastNotifSampleTimeMs: Long = 0L
     @Volatile
     private var lastNotifUpdateTimeMs: Long = 0L
+    @Volatile
+    private var smoothedDownBps: Double = 0.0
+    @Volatile
+    private var smoothedUpBps: Double = 0.0
     @Volatile
     private var lastDisplayedDownBps: Long = -1L
     @Volatile
@@ -560,6 +640,13 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } catch (_: Exception) {}
             }
+        }
+        synchronized(graphLock) {
+            try {
+                graphBitmap?.recycle()
+            } catch (_: Exception) {}
+            graphBitmap = null
+            graphCanvas = null
         }
         super.onDestroy()
     }
@@ -1146,9 +1233,16 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lastNotifTotalDown = 0L
         lastNotifSampleTimeMs = 0L
         lastNotifUpdateTimeMs = 0L
+        smoothedDownBps = 0.0
+        smoothedUpBps = 0.0
         lastDisplayedDownBps = -1L
         lastDisplayedUpBps = -1L
         lastDisplayedTotalSum = -1L
+        synchronized(graphLock) {
+            rxHistory.fill(0L)
+            txHistory.fill(0L)
+            historyHead = 0
+        }
     }
 
     private fun handleTrafficStats(
@@ -1160,37 +1254,72 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (!isRunning || isPaused) return
 
         val nowMs = SystemClock.elapsedRealtime()
-        val lastUpdate = lastNotifUpdateTimeMs
-        if (lastUpdate != 0L && nowMs - lastUpdate < 1000L) {
+        val prevSampleTime = lastNotifSampleTimeMs
+        if (prevSampleTime > 0L && nowMs - prevSampleTime < 350L) {
             return
         }
 
-        val prevSampleTime = lastNotifSampleTimeMs
-        var downBps = 0L
-        var upBps = 0L
+        var sampleDownBps = 0.0
+        var sampleUpBps = 0.0
 
         if (prevSampleTime > 0L) {
             val elapsedSec = (nowMs - prevSampleTime) / 1000.0
             if (elapsedSec > 0.1 && elapsedSec < 15.0) {
                 val deltaDown = if (totalDown >= lastNotifTotalDown) totalDown - lastNotifTotalDown else 0L
                 val deltaUp = if (totalUp >= lastNotifTotalUp) totalUp - lastNotifTotalUp else 0L
-                downBps = (deltaDown / elapsedSec).toLong()
-                upBps = (deltaUp / elapsedSec).toLong()
+                sampleDownBps = deltaDown / elapsedSec
+                sampleUpBps = deltaUp / elapsedSec
             } else {
-                if (rawDownSpeed > 0L) downBps = rawDownSpeed
-                if (rawUpSpeed > 0L) upBps = rawUpSpeed
+                if (rawDownSpeed > 0L) sampleDownBps = rawDownSpeed.toDouble()
+                if (rawUpSpeed > 0L) sampleUpBps = rawUpSpeed.toDouble()
             }
         } else {
-            if (rawDownSpeed > 0L) downBps = rawDownSpeed
-            if (rawUpSpeed > 0L) upBps = rawUpSpeed
+            if (rawDownSpeed > 0L) sampleDownBps = rawDownSpeed.toDouble()
+            if (rawUpSpeed > 0L) sampleUpBps = rawUpSpeed.toDouble()
         }
 
         lastNotifSampleTimeMs = nowMs
         lastNotifTotalDown = totalDown
         lastNotifTotalUp = totalUp
 
+        smoothedDownBps = if (sampleDownBps > 0.0) {
+            if (smoothedDownBps > 0.0) smoothedDownBps * 0.35 + sampleDownBps * 0.65 else sampleDownBps
+        } else {
+            val decayed = smoothedDownBps * 0.45
+            if (decayed < 64.0) 0.0 else decayed
+        }
+
+        smoothedUpBps = if (sampleUpBps > 0.0) {
+            if (smoothedUpBps > 0.0) smoothedUpBps * 0.35 + sampleUpBps * 0.65 else sampleUpBps
+        } else {
+            val decayed = smoothedUpBps * 0.45
+            if (decayed < 64.0) 0.0 else decayed
+        }
+
+        val downBps = smoothedDownBps.toLong()
+        val upBps = smoothedUpBps.toLong()
+
+        var hasNonZeroHistory = false
+        synchronized(graphLock) {
+            historyHead = (historyHead + 1) % GRAPH_HISTORY_SIZE
+            rxHistory[historyHead] = downBps
+            txHistory[historyHead] = upBps
+            for (i in 0 until GRAPH_HISTORY_SIZE) {
+                if (rxHistory[i] > 0L || txHistory[i] > 0L) {
+                    hasNonZeroHistory = true
+                    break
+                }
+            }
+        }
+
+        val lastUpdate = lastNotifUpdateTimeMs
+        if (lastUpdate != 0L && nowMs - lastUpdate < 1000L) {
+            return
+        }
+
         val totalSum = totalDown + totalUp
         val hasChanged = downBps > 0L || upBps > 0L ||
+            hasNonZeroHistory ||
             lastDisplayedDownBps != downBps || lastDisplayedUpBps != upBps ||
             totalSum != lastDisplayedTotalSum
         if (!hasChanged && lastUpdate != 0L) {
@@ -1207,10 +1336,143 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lastDisplayedUpBps = upBps
         lastDisplayedTotalSum = totalSum
 
-        val notification = buildConnectedNotification(downBps, upBps, totalDown, totalUp)
         synchronized(notificationLock) {
             if (!isRunning || isPaused) return
+            val notification = buildConnectedNotification(downBps, upBps, totalDown, totalUp)
             updateForegroundNotification(notification)
+        }
+    }
+
+    private fun renderTrafficGraphBitmap(): Pair<Bitmap, Long> {
+        synchronized(graphLock) {
+            val bmp = graphBitmap ?: Bitmap.createBitmap(
+                GRAPH_WIDTH_PX,
+                GRAPH_HEIGHT_PX,
+                Bitmap.Config.ARGB_8888
+            ).also {
+                graphBitmap = it
+                graphCanvas = Canvas(it)
+            }
+            val canvas = graphCanvas ?: Canvas(bmp).also { graphCanvas = it }
+
+            val w = GRAPH_WIDTH_PX.toFloat()
+            val h = GRAPH_HEIGHT_PX.toFloat()
+
+            bmp.eraseColor(Color.TRANSPARENT)
+
+            graphClipPath.reset()
+            graphClipPath.addRoundRect(graphRect, 10f, 10f, Path.Direction.CW)
+
+            canvas.drawRoundRect(graphRect, 10f, 10f, graphBgPaint)
+
+            canvas.save()
+            canvas.clipPath(graphClipPath)
+
+            // Oscilloscope horizontal and vertical grid lines
+            canvas.drawLine(0f, h * 0.25f, w, h * 0.25f, graphGridPaint)
+            canvas.drawLine(0f, h * 0.50f, w, h * 0.50f, graphGridPaint)
+            canvas.drawLine(0f, h * 0.75f, w, h * 0.75f, graphGridPaint)
+            for (d in 1..4) {
+                val gx = w * d / 5f
+                canvas.drawLine(gx, 0f, gx, h, graphGridPaint)
+            }
+
+            var peakBps = 0L
+            for (i in 0 until GRAPH_HISTORY_SIZE) {
+                if (rxHistory[i] > peakBps) peakBps = rxHistory[i]
+                if (txHistory[i] > peakBps) peakBps = txHistory[i]
+            }
+
+            val scaleMax = maxOf(GRAPH_MIN_SCALE_BPS, peakBps * 1.2)
+            val usableH = h - 10f
+            val baseY = h - 3f
+            val stepX = w / (GRAPH_HISTORY_SIZE - 1).toFloat()
+
+            graphRxPath.reset()
+            graphRxFillPath.reset()
+            graphTxPath.reset()
+            graphTxFillPath.reset()
+
+            var prevRxX = 0f
+            var prevRxY = baseY
+            var prevTxX = 0f
+            var prevTxY = baseY
+            var lastRxBps = 0L
+            var lastTxBps = 0L
+
+            for (i in 0 until GRAPH_HISTORY_SIZE) {
+                val bufIdx = (historyHead + 1 + i) % GRAPH_HISTORY_SIZE
+                val rxVal = rxHistory[bufIdx]
+                val txVal = txHistory[bufIdx]
+                lastRxBps = rxVal
+                lastTxBps = txVal
+
+                val x = i * stepX
+                val rxNorm = (rxVal / scaleMax).coerceIn(0.0, 1.0).toFloat()
+                val txNorm = (txVal / scaleMax).coerceIn(0.0, 1.0).toFloat()
+                val rxY = baseY - rxNorm * usableH
+                val txY = baseY - txNorm * usableH
+
+                if (i == 0) {
+                    graphRxPath.moveTo(x, rxY)
+                    graphRxFillPath.moveTo(x, baseY)
+                    graphRxFillPath.lineTo(x, rxY)
+
+                    graphTxPath.moveTo(x, txY)
+                    graphTxFillPath.moveTo(x, baseY)
+                    graphTxFillPath.lineTo(x, txY)
+                } else {
+                    val midRxX = (prevRxX + x) * 0.5f
+                    val midRxY = (prevRxY + rxY) * 0.5f
+                    graphRxPath.quadTo(prevRxX, prevRxY, midRxX, midRxY)
+                    graphRxFillPath.quadTo(prevRxX, prevRxY, midRxX, midRxY)
+
+                    val midTxX = (prevTxX + x) * 0.5f
+                    val midTxY = (prevTxY + txY) * 0.5f
+                    graphTxPath.quadTo(prevTxX, prevTxY, midTxX, midTxY)
+                    graphTxFillPath.quadTo(prevTxX, prevTxY, midTxX, midTxY)
+
+                    if (i == GRAPH_HISTORY_SIZE - 1) {
+                        graphRxPath.lineTo(x, rxY)
+                        graphRxFillPath.lineTo(x, rxY)
+                        graphTxPath.lineTo(x, txY)
+                        graphTxFillPath.lineTo(x, txY)
+                    }
+                }
+                prevRxX = x
+                prevRxY = rxY
+                prevTxX = x
+                prevTxY = txY
+            }
+
+            graphRxFillPath.lineTo(w, baseY)
+            graphRxFillPath.close()
+            graphTxFillPath.lineTo(w, baseY)
+            graphTxFillPath.close()
+
+            canvas.drawPath(graphTxFillPath, graphTxFillPaint)
+            canvas.drawPath(graphTxPath, graphTxStrokePaint)
+            canvas.drawPath(graphRxFillPath, graphRxFillPaint)
+            canvas.drawPath(graphRxPath, graphRxStrokePaint)
+
+            // Leading-edge sensor dots on the right side
+            if (lastTxBps > 0L) {
+                graphDotPaint.color = Color.parseColor("#6600FF88")
+                canvas.drawCircle(prevTxX - 2f, prevTxY, 5.5f, graphDotPaint)
+                graphDotPaint.color = Color.parseColor("#00FF88")
+                canvas.drawCircle(prevTxX - 2f, prevTxY, 3.0f, graphDotPaint)
+            }
+            if (lastRxBps > 0L) {
+                graphDotPaint.color = Color.parseColor("#6600F0FF")
+                canvas.drawCircle(prevRxX - 2f, prevRxY, 6.0f, graphDotPaint)
+                graphDotPaint.color = Color.parseColor("#00F0FF")
+                canvas.drawCircle(prevRxX - 2f, prevRxY, 3.2f, graphDotPaint)
+            }
+
+            canvas.restore()
+            canvas.drawRoundRect(graphRect, 10f, 10f, graphBorderPaint)
+
+            return Pair(bmp, peakBps)
         }
     }
 
@@ -1362,7 +1624,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             append("Всего за сессию: ").append(totalAllStr)
         }
 
-        return baseNotificationBuilder(
+        val builder = baseNotificationBuilder(
             title = "linkpc • $modeLabel",
             contentText = compactText,
             bigText = expandedText,
@@ -1390,7 +1652,24 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 "Отключить",
                 createActionPendingIntent(ACTION_STOP, REQ_CODE_STOP)
             )
-            .build()
+
+        try {
+            val (graphBmp, peakBps) = renderTrafficGraphBitmap()
+            val remoteViews = RemoteViews(packageName, R.layout.notification_vpn_expanded).apply {
+                setTextViewText(R.id.tv_rx_stats, "↓ $downSpeedStr ($totalDownStr)")
+                setTextViewText(R.id.tv_tx_stats, "↑ $upSpeedStr ($totalUpStr)")
+                setTextViewText(R.id.tv_total_stats, "Всего: $totalAllStr")
+                setTextViewText(R.id.tv_peak_stats, "Пик: ${formatSpeed(peakBps)}")
+                setImageViewBitmap(R.id.iv_traffic_graph, graphBmp)
+            }
+            builder
+                .setCustomBigContentView(remoteViews)
+                .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+        } catch (e: Throwable) {
+            Log.w(TAG, "Falling back to text notification style", e)
+        }
+
+        return builder.build()
     }
 
     private fun buildPausedNotification(totalDown: Long, totalUp: Long): Notification {
