@@ -73,10 +73,11 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val KEY_LAST_CONFIG = "last_config"
         private const val KEY_LAST_ROUTING_MODE = "last_routing_mode"
 
-        private const val GRAPH_HISTORY_SIZE = 44
-        private const val GRAPH_WIDTH_PX = 440
-        private const val GRAPH_HEIGHT_PX = 88
+        private const val GRAPH_HISTORY_SIZE = 56
+        private const val GRAPH_WIDTH_PX = 360
+        private const val GRAPH_HEIGHT_PX = 72
         private const val GRAPH_MIN_SCALE_BPS = 32_000.0 // 256 Кбит/с minimum vertical scale
+        private const val NOTIF_UPDATE_INTERVAL_MS = 800L
 
         @Volatile
         var isRunning = false
@@ -111,7 +112,10 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private val rxHistory = LongArray(GRAPH_HISTORY_SIZE)
     private val txHistory = LongArray(GRAPH_HISTORY_SIZE)
+    private val rxYPoints = FloatArray(GRAPH_HISTORY_SIZE)
+    private val txYPoints = FloatArray(GRAPH_HISTORY_SIZE)
     private var historyHead = 0
+    private var smoothedGraphScaleBps = GRAPH_MIN_SCALE_BPS
     private var graphBitmap: Bitmap? = null
     private var graphCanvas: Canvas? = null
 
@@ -418,7 +422,9 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
             VpnEvents.sendStatus("connected", connectedTimeMillis)
             lastNotifUpdateTimeMs = SystemClock.elapsedRealtime()
-            updateForegroundNotification(buildConnectedNotification(0L, 0L, 0L, 0L))
+            synchronized(notificationLock) {
+                updateForegroundNotification(buildConnectedNotification(0L, 0L, 0L, 0L))
+            }
             VpnEvents.log("Service", "Туннель linkpc успешно запущен и готов к передаче данных")
         } catch (e: Throwable) {
             isStarting = false
@@ -1242,6 +1248,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             rxHistory.fill(0L)
             txHistory.fill(0L)
             historyHead = 0
+            smoothedGraphScaleBps = GRAPH_MIN_SCALE_BPS
         }
     }
 
@@ -1283,16 +1290,16 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lastNotifTotalUp = totalUp
 
         smoothedDownBps = if (sampleDownBps > 0.0) {
-            if (smoothedDownBps > 0.0) smoothedDownBps * 0.35 + sampleDownBps * 0.65 else sampleDownBps
+            if (smoothedDownBps > 0.0) smoothedDownBps * 0.45 + sampleDownBps * 0.55 else sampleDownBps
         } else {
-            val decayed = smoothedDownBps * 0.45
+            val decayed = smoothedDownBps * 0.50
             if (decayed < 64.0) 0.0 else decayed
         }
 
         smoothedUpBps = if (sampleUpBps > 0.0) {
-            if (smoothedUpBps > 0.0) smoothedUpBps * 0.35 + sampleUpBps * 0.65 else sampleUpBps
+            if (smoothedUpBps > 0.0) smoothedUpBps * 0.45 + sampleUpBps * 0.55 else sampleUpBps
         } else {
-            val decayed = smoothedUpBps * 0.45
+            val decayed = smoothedUpBps * 0.50
             if (decayed < 64.0) 0.0 else decayed
         }
 
@@ -1312,8 +1319,14 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
         }
 
+        // Do not render bitmaps or wake SystemUI while the screen is off
+        val isScreenOn = powerManager?.isInteractive ?: true
+        if (!isScreenOn) {
+            return
+        }
+
         val lastUpdate = lastNotifUpdateTimeMs
-        if (lastUpdate != 0L && nowMs - lastUpdate < 1000L) {
+        if (lastUpdate != 0L && nowMs - lastUpdate < NOTIF_UPDATE_INTERVAL_MS) {
             return
         }
 
@@ -1323,11 +1336,6 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             lastDisplayedDownBps != downBps || lastDisplayedUpBps != upBps ||
             totalSum != lastDisplayedTotalSum
         if (!hasChanged && lastUpdate != 0L) {
-            return
-        }
-
-        val isScreenOn = powerManager?.isInteractive ?: true
-        if (!isScreenOn && lastUpdate != 0L && nowMs - lastUpdate < 5000L) {
             return
         }
 
@@ -1383,23 +1391,21 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 if (txHistory[i] > peakBps) peakBps = txHistory[i]
             }
 
-            val scaleMax = maxOf(GRAPH_MIN_SCALE_BPS, peakBps * 1.2)
-            val usableH = h - 10f
+            val targetScale = maxOf(GRAPH_MIN_SCALE_BPS, peakBps * 1.18)
+            smoothedGraphScaleBps = if (targetScale >= smoothedGraphScaleBps) {
+                targetScale
+            } else {
+                maxOf(GRAPH_MIN_SCALE_BPS, smoothedGraphScaleBps * 0.88 + targetScale * 0.12)
+            }
+            val scaleMax = smoothedGraphScaleBps
+
+            val topY = 5f
             val baseY = h - 3f
+            val usableH = baseY - topY
             val stepX = w / (GRAPH_HISTORY_SIZE - 1).toFloat()
 
-            graphRxPath.reset()
-            graphRxFillPath.reset()
-            graphTxPath.reset()
-            graphTxFillPath.reset()
-
-            var prevRxX = 0f
-            var prevRxY = baseY
-            var prevTxX = 0f
-            var prevTxY = baseY
             var lastRxBps = 0L
             var lastTxBps = 0L
-
             for (i in 0 until GRAPH_HISTORY_SIZE) {
                 val bufIdx = (historyHead + 1 + i) % GRAPH_HISTORY_SIZE
                 val rxVal = rxHistory[bufIdx]
@@ -1407,66 +1413,36 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 lastRxBps = rxVal
                 lastTxBps = txVal
 
-                val x = i * stepX
                 val rxNorm = (rxVal / scaleMax).coerceIn(0.0, 1.0).toFloat()
                 val txNorm = (txVal / scaleMax).coerceIn(0.0, 1.0).toFloat()
-                val rxY = baseY - rxNorm * usableH
-                val txY = baseY - txNorm * usableH
-
-                if (i == 0) {
-                    graphRxPath.moveTo(x, rxY)
-                    graphRxFillPath.moveTo(x, baseY)
-                    graphRxFillPath.lineTo(x, rxY)
-
-                    graphTxPath.moveTo(x, txY)
-                    graphTxFillPath.moveTo(x, baseY)
-                    graphTxFillPath.lineTo(x, txY)
-                } else {
-                    val midRxX = (prevRxX + x) * 0.5f
-                    val midRxY = (prevRxY + rxY) * 0.5f
-                    graphRxPath.quadTo(prevRxX, prevRxY, midRxX, midRxY)
-                    graphRxFillPath.quadTo(prevRxX, prevRxY, midRxX, midRxY)
-
-                    val midTxX = (prevTxX + x) * 0.5f
-                    val midTxY = (prevTxY + txY) * 0.5f
-                    graphTxPath.quadTo(prevTxX, prevTxY, midTxX, midTxY)
-                    graphTxFillPath.quadTo(prevTxX, prevTxY, midTxX, midTxY)
-
-                    if (i == GRAPH_HISTORY_SIZE - 1) {
-                        graphRxPath.lineTo(x, rxY)
-                        graphRxFillPath.lineTo(x, rxY)
-                        graphTxPath.lineTo(x, txY)
-                        graphTxFillPath.lineTo(x, txY)
-                    }
-                }
-                prevRxX = x
-                prevRxY = rxY
-                prevTxX = x
-                prevTxY = txY
+                rxYPoints[i] = baseY - rxNorm * usableH
+                txYPoints[i] = baseY - txNorm * usableH
             }
 
-            graphRxFillPath.lineTo(w, baseY)
-            graphRxFillPath.close()
-            graphTxFillPath.lineTo(w, baseY)
-            graphTxFillPath.close()
+            buildSmoothSplinePaths(rxYPoints, stepX, topY, baseY, graphRxPath, graphRxFillPath)
+            buildSmoothSplinePaths(txYPoints, stepX, topY, baseY, graphTxPath, graphTxFillPath)
 
             canvas.drawPath(graphTxFillPath, graphTxFillPaint)
             canvas.drawPath(graphTxPath, graphTxStrokePaint)
             canvas.drawPath(graphRxFillPath, graphRxFillPaint)
             canvas.drawPath(graphRxPath, graphRxStrokePaint)
 
+            val lastX = w - 2f
+            val lastTxY = txYPoints[GRAPH_HISTORY_SIZE - 1]
+            val lastRxY = rxYPoints[GRAPH_HISTORY_SIZE - 1]
+
             // Leading-edge sensor dots on the right side
             if (lastTxBps > 0L) {
                 graphDotPaint.color = Color.parseColor("#6600FF88")
-                canvas.drawCircle(prevTxX - 2f, prevTxY, 5.5f, graphDotPaint)
+                canvas.drawCircle(lastX, lastTxY, 5.0f, graphDotPaint)
                 graphDotPaint.color = Color.parseColor("#00FF88")
-                canvas.drawCircle(prevTxX - 2f, prevTxY, 3.0f, graphDotPaint)
+                canvas.drawCircle(lastX, lastTxY, 2.6f, graphDotPaint)
             }
             if (lastRxBps > 0L) {
                 graphDotPaint.color = Color.parseColor("#6600F0FF")
-                canvas.drawCircle(prevRxX - 2f, prevRxY, 6.0f, graphDotPaint)
+                canvas.drawCircle(lastX, lastRxY, 5.4f, graphDotPaint)
                 graphDotPaint.color = Color.parseColor("#00F0FF")
-                canvas.drawCircle(prevRxX - 2f, prevRxY, 3.2f, graphDotPaint)
+                canvas.drawCircle(lastX, lastRxY, 2.8f, graphDotPaint)
             }
 
             canvas.restore()
@@ -1474,6 +1450,48 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
             return Pair(bmp, peakBps)
         }
+    }
+
+    private fun buildSmoothSplinePaths(
+        yPoints: FloatArray,
+        stepX: Float,
+        topY: Float,
+        baseY: Float,
+        strokePath: Path,
+        fillPath: Path
+    ) {
+        val count = yPoints.size
+        strokePath.reset()
+        fillPath.reset()
+        if (count == 0) return
+
+        val firstY = yPoints[0]
+        strokePath.moveTo(0f, firstY)
+        fillPath.moveTo(0f, baseY)
+        fillPath.lineTo(0f, firstY)
+
+        for (i in 0 until count - 1) {
+            val x0 = if (i > 0) (i - 1) * stepX else 0f
+            val y0 = yPoints[if (i > 0) i - 1 else 0]
+            val x1 = i * stepX
+            val y1 = yPoints[i]
+            val x2 = (i + 1) * stepX
+            val y2 = yPoints[i + 1]
+            val x3 = if (i + 2 < count) (i + 2) * stepX else x2
+            val y3 = yPoints[if (i + 2 < count) i + 2 else count - 1]
+
+            val cp1x = x1 + (x2 - x0) / 6f
+            val cp1y = (y1 + (y2 - y0) / 6f).coerceIn(topY, baseY)
+            val cp2x = x2 - (x3 - x1) / 6f
+            val cp2y = (y2 - (y3 - y1) / 6f).coerceIn(topY, baseY)
+
+            strokePath.cubicTo(cp1x, cp1y, cp2x, cp2y, x2, y2)
+            fillPath.cubicTo(cp1x, cp1y, cp2x, cp2y, x2, y2)
+        }
+
+        val lastX = (count - 1) * stepX
+        fillPath.lineTo(lastX, baseY)
+        fillPath.close()
     }
 
     private fun formatSpeed(bytesPerSec: Long): String {
@@ -1617,10 +1635,10 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val totalUpStr = formatBytes(totalUp)
         val totalAllStr = formatBytes(totalDown + totalUp)
 
-        val compactText = "↓ $downSpeedStr  ↑ $upSpeedStr • $totalAllStr"
+        val compactText = "Вх: $downSpeedStr  Исх: $upSpeedStr • $totalAllStr"
         val expandedText = buildString {
-            append("↓ Входящий: ").append(downSpeedStr).append(" (").append(totalDownStr).append(")\n")
-            append("↑ Исходящий: ").append(upSpeedStr).append(" (").append(totalUpStr).append(")\n")
+            append("Входящий: ").append(downSpeedStr).append(" (").append(totalDownStr).append(")\n")
+            append("Исходящий: ").append(upSpeedStr).append(" (").append(totalUpStr).append(")\n")
             append("Всего за сессию: ").append(totalAllStr)
         }
 
@@ -1656,8 +1674,8 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         try {
             val (graphBmp, peakBps) = renderTrafficGraphBitmap()
             val remoteViews = RemoteViews(packageName, R.layout.notification_vpn_expanded).apply {
-                setTextViewText(R.id.tv_rx_stats, "↓ $downSpeedStr ($totalDownStr)")
-                setTextViewText(R.id.tv_tx_stats, "↑ $upSpeedStr ($totalUpStr)")
+                setTextViewText(R.id.tv_rx_stats, "$downSpeedStr ($totalDownStr)")
+                setTextViewText(R.id.tv_tx_stats, "$upSpeedStr ($totalUpStr)")
                 setTextViewText(R.id.tv_total_stats, "Всего: $totalAllStr")
                 setTextViewText(R.id.tv_peak_stats, "Пик: ${formatSpeed(peakBps)}")
                 setImageViewBitmap(R.id.iv_traffic_graph, graphBmp)
@@ -1679,8 +1697,8 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val compactText = "Туннель приостановлен • Трафик: $totalAllStr"
         val expandedText = buildString {
             append("Защищенный туннель временно на паузе.\n")
-            append("Накоплено до паузы: ↓ ").append(totalDownStr)
-                .append("  ↑ ").append(totalUpStr)
+            append("Накоплено до паузы: Вх ").append(totalDownStr)
+                .append("  Исх ").append(totalUpStr)
                 .append(" (Всего: ").append(totalAllStr).append(")")
         }
 
