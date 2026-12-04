@@ -495,7 +495,7 @@ object VpnEvents {
         } catch (_: Exception) {}
     }
 
-    fun sendStatus(status: String, connectedTime: Long = 0L, emitLog: Boolean = true) {
+    fun sendStatus(status: String, connectedTime: Long = 0L, emitLog: Boolean = true, isSync: Boolean = false) {
         val effectiveTime = if (connectedTime > 0) connectedTime else LinkpcVpnService.connectedTimeMillis
         if (emitLog && status != lastLoggedStatus) {
             lastLoggedStatus = status
@@ -517,6 +517,9 @@ object VpnEvents {
                 )
                 if (status == "connected" && effectiveTime > 0) {
                     map["connected_time"] = effectiveTime
+                }
+                if (isSync) {
+                    map["sync"] = true
                 }
                 eventSink?.success(map)
             } catch (_: Exception) {}

@@ -62,7 +62,17 @@ class VpnService {
       if (type == 'status') {
         final stateStr = event['state'] as String? ?? 'disconnected';
         final connectedTimeMs = (event['connected_time'] as num?)?.toInt();
-        _setStatus(_parseStatus(stateStr), connectedTimeMs: connectedTimeMs);
+        final isSync = event['sync'] == true;
+        final parsed = _parseStatus(stateStr);
+        if (isSync) {
+          if (parsed == VpnStatus.disconnected && _currentStatus == VpnStatus.error) {
+            return;
+          }
+          if (parsed == _currentStatus && parsed != VpnStatus.connected) {
+            return;
+          }
+        }
+        _setStatus(parsed, connectedTimeMs: connectedTimeMs);
       } else if (type == 'traffic') {
         final rawUpSpeed = (event['up_speed'] as num?)?.toInt() ?? 0;
         final rawDownSpeed = (event['down_speed'] as num?)?.toInt() ?? 0;
@@ -788,6 +798,7 @@ class VpnService {
     try {
       final res = await _channel.invokeMethod<bool>('start', {
         'config': processedConfig,
+        'routing_mode': routingMode,
       });
 
       if (res == true) {

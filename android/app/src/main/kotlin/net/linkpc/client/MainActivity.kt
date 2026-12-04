@@ -14,6 +14,7 @@ class MainActivity: FlutterActivity() {
     private val EVENT_CHANNEL = "net.linkpc.client/events"
     private val VPN_REQUEST_CODE = 2052
     private var pendingConfig: String? = null
+    private var pendingRoutingMode: String? = null
     private var pendingResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
@@ -25,8 +26,16 @@ class MainActivity: FlutterActivity() {
     override fun onResume() {
         super.onResume()
         VpnEvents.setAppInForeground(true)
-        if (LinkpcVpnService.isRunning) {
-            VpnEvents.sendStatus("connected", LinkpcVpnService.connectedTimeMillis, emitLog = false)
+        when {
+            LinkpcVpnService.isRunning -> {
+                VpnEvents.sendStatus("connected", LinkpcVpnService.connectedTimeMillis, emitLog = false)
+            }
+            LinkpcVpnService.isStarting -> {
+                VpnEvents.sendStatus("connecting", emitLog = false, isSync = true)
+            }
+            else -> {
+                VpnEvents.sendStatus("disconnected", emitLog = false, isSync = true)
+            }
         }
     }
 
@@ -55,6 +64,7 @@ class MainActivity: FlutterActivity() {
             when (call.method) {
                 "start" -> {
                     val config = call.argument<String>("config")
+                    val routingMode = call.argument<String>("routing_mode")
                     if (config.isNullOrEmpty()) {
                         result.error("INVALID_CONFIG", "Config cannot be empty", null)
                         return@setMethodCallHandler
@@ -63,10 +73,11 @@ class MainActivity: FlutterActivity() {
                     val prepareIntent = VpnService.prepare(this)
                     if (prepareIntent != null) {
                         pendingConfig = config
+                        pendingRoutingMode = routingMode
                         pendingResult = result
                         startActivityForResult(prepareIntent, VPN_REQUEST_CODE)
                     } else {
-                        startVpnService(config)
+                        startVpnService(config, routingMode)
                         result.success(true)
                     }
                 }
@@ -107,21 +118,25 @@ class MainActivity: FlutterActivity() {
         if (requestCode == VPN_REQUEST_CODE) {
             if (resultCode == Activity.RESULT_OK) {
                 pendingConfig?.let {
-                    startVpnService(it)
+                    startVpnService(it, pendingRoutingMode)
                     pendingResult?.success(true)
                 }
             } else {
                 pendingResult?.error("PERMISSION_DENIED", "VPN permission was denied", null)
             }
             pendingConfig = null
+            pendingRoutingMode = null
             pendingResult = null
         }
     }
 
-    private fun startVpnService(config: String) {
+    private fun startVpnService(config: String, routingMode: String? = null) {
         val intent = Intent(this, LinkpcVpnService::class.java).apply {
             action = LinkpcVpnService.ACTION_START
             putExtra(LinkpcVpnService.EXTRA_CONFIG, config)
+            if (!routingMode.isNullOrBlank()) {
+                putExtra(LinkpcVpnService.EXTRA_ROUTING_MODE, routingMode)
+            }
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

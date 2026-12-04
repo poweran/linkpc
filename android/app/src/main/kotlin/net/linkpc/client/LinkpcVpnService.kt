@@ -16,13 +16,17 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.*
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.util.Locale
 
 class StringArray(private val list: List<String>) : StringIterator {
     private var idx = 0
@@ -42,12 +46,34 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val TAG = "LinkpcVpnService"
         const val ACTION_START = "net.linkpc.client.START"
         const val ACTION_STOP = "net.linkpc.client.STOP"
+        const val ACTION_PAUSE = "net.linkpc.client.PAUSE"
+        const val ACTION_RESUME = "net.linkpc.client.RESUME"
+        const val ACTION_RECONNECT = "net.linkpc.client.RECONNECT"
         const val EXTRA_CONFIG = "extra_config"
+        const val EXTRA_ROUTING_MODE = "extra_routing_mode"
         const val CHANNEL_ID = "linkpc_vpn_channel"
         const val NOTIFICATION_ID = 1001
 
+        private const val REQ_CODE_OPEN_APP = 100
+        private const val REQ_CODE_PAUSE = 101
+        private const val REQ_CODE_RESUME = 102
+        private const val REQ_CODE_RECONNECT = 103
+        private const val REQ_CODE_STOP = 104
+
+        private const val PREFS_NAME = "linkpc_vpn_service_state"
+        private const val KEY_LAST_CONFIG = "last_config"
+        private const val KEY_LAST_ROUTING_MODE = "last_routing_mode"
+
         @Volatile
         var isRunning = false
+            private set
+
+        @Volatile
+        var isStarting = false
+            private set
+
+        @Volatile
+        var isPaused = false
             private set
 
         @Volatile
@@ -59,12 +85,37 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val notificationLock = Any()
     private var vpnInterface: ParcelFileDescriptor? = null
     private var commandServer: CommandServer? = null
     private var commandClient: CommandClient? = null
     private var defaultInterfaceListener: InterfaceUpdateListener? = null
     private var connectivityManager: ConnectivityManager? = null
+    private var powerManager: PowerManager? = null
     private var networkHandlerThread: android.os.HandlerThread? = null
+
+    @Volatile
+    private var activeConfig: String? = null
+    @Volatile
+    private var activeRoutingMode: String? = null
+    @Volatile
+    private var lastNotifTotalUp: Long = 0L
+    @Volatile
+    private var lastNotifTotalDown: Long = 0L
+    @Volatile
+    private var lastNotifSampleTimeMs: Long = 0L
+    @Volatile
+    private var lastNotifUpdateTimeMs: Long = 0L
+    @Volatile
+    private var lastDisplayedDownBps: Long = -1L
+    @Volatile
+    private var lastDisplayedUpBps: Long = -1L
+    @Volatile
+    private var lastDisplayedTotalSum: Long = -1L
+    @Volatile
+    private var pausedTotalDown: Long = 0L
+    @Volatile
+    private var pausedTotalUp: Long = 0L
     @Volatile
     private var lastTargetNet: Network? = null
     @Volatile
@@ -111,31 +162,78 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val logFile = File(getExternalFilesDir(null) ?: filesDir, "linkpc.log")
         VpnEvents.initLogFile(logFile)
         VpnEvents.log("Service", "Служба LinkpcVpnService создана", fields = mapOf("logFile" to logFile.absolutePath))
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        restoreSavedSessionMeta()
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: return START_NOT_STICKY
 
-        if (action == ACTION_START) {
-            // Android requirement: startForeground immediately
-            ensureForegroundNotification("Подключение к шлюзу linkpc...")
+        when (action) {
+            ACTION_START -> {
+                isPaused = false
+                val routingMode = intent.getStringExtra(EXTRA_ROUTING_MODE)
+                if (!routingMode.isNullOrBlank()) {
+                    activeRoutingMode = routingMode
+                }
 
-            val config = intent.getStringExtra(EXTRA_CONFIG) ?: ""
-            if (config.isBlank()) {
-                VpnEvents.log("Service", "Передан пустой конфиг", level = "error")
-                stopTunnel()
-                return START_NOT_STICKY
+                // Android requirement: startForeground immediately
+                if (isRunning) {
+                    ensureForegroundNotification(
+                        buildConnectedNotification(
+                            lastDisplayedDownBps.coerceAtLeast(0L),
+                            lastDisplayedUpBps.coerceAtLeast(0L),
+                            lastNotifTotalDown,
+                            lastNotifTotalUp
+                        )
+                    )
+                } else {
+                    ensureForegroundNotification(buildConnectingNotification())
+                }
+
+                val config = intent.getStringExtra(EXTRA_CONFIG) ?: ""
+                if (config.isBlank()) {
+                    VpnEvents.log("Service", "Передан пустой конфиг", level = "error")
+                    stopTunnel()
+                    return START_NOT_STICKY
+                }
+
+                saveSessionMeta(config, activeRoutingMode)
+                Thread({
+                    startTunnel(config)
+                }, "linkpc-tunnel-start").start()
             }
-
-            Thread({
-                startTunnel(config)
-            }, "linkpc-tunnel-start").start()
-
-        } else if (action == ACTION_STOP) {
-            Thread({
-                stopTunnel()
-            }, "linkpc-tunnel-stop").start()
+            ACTION_STOP -> {
+                if (!isRunning && !isStarting && !isPaused) {
+                    ensureForegroundNotification(buildDisconnectingNotification())
+                }
+                Thread({
+                    stopTunnel()
+                }, "linkpc-tunnel-stop").start()
+            }
+            ACTION_PAUSE -> {
+                if (!isRunning && !isStarting) {
+                    ensureForegroundNotification(buildPausedNotification(pausedTotalDown, pausedTotalUp))
+                }
+                Thread({
+                    pauseTunnel()
+                }, "linkpc-tunnel-pause").start()
+            }
+            ACTION_RESUME -> {
+                isPaused = false
+                ensureForegroundNotification(buildConnectingNotification())
+                Thread({
+                    resumeTunnel()
+                }, "linkpc-tunnel-resume").start()
+            }
+            ACTION_RECONNECT -> {
+                isPaused = false
+                ensureForegroundNotification(buildConnectingNotification())
+                Thread({
+                    reconnectTunnel()
+                }, "linkpc-tunnel-reconnect").start()
+            }
         }
 
         return START_NOT_STICKY
@@ -146,9 +244,20 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (isRunning) {
             VpnEvents.sendStatus("connected", connectedTimeMillis, emitLog = false)
             VpnEvents.log("Service", "Туннель уже запущен")
+            updateForegroundNotification(
+                buildConnectedNotification(
+                    lastDisplayedDownBps.coerceAtLeast(0L),
+                    lastDisplayedUpBps.coerceAtLeast(0L),
+                    lastNotifTotalDown,
+                    lastNotifTotalUp
+                )
+            )
             return
         }
 
+        isStarting = true
+        isPaused = false
+        resetTrafficCounters()
         VpnEvents.sendStatus("connecting")
         VpnEvents.log("Service", "Запуск туннеля linkpc...")
 
@@ -215,6 +324,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             VpnEvents.log("Core", "Запуск sing-box CommandServer с конфигурацией...")
             server.startOrReloadService(config, OverrideOptions())
             isRunning = true
+            isStarting = false
             connectedTimeMillis = System.currentTimeMillis()
 
             // Connect CommandClient to stream live sing-box logs and real traffic metrics (500ms intervals)
@@ -227,9 +337,11 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             startMonitoringClient(clientOptions)
 
             VpnEvents.sendStatus("connected", connectedTimeMillis)
-            updateForegroundNotification("Шлюз linkpc активен • Трафик зашифрован")
+            lastNotifUpdateTimeMs = SystemClock.elapsedRealtime()
+            updateForegroundNotification(buildConnectedNotification(0L, 0L, 0L, 0L))
             VpnEvents.log("Service", "Туннель linkpc успешно запущен и готов к передаче данных")
         } catch (e: Throwable) {
+            isStarting = false
             VpnEvents.log("Service", "Критическая ошибка запуска туннеля: ${e.message}", level = "error")
             stopTunnel()
         }
@@ -291,6 +403,12 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         status.uplinkTotal,
                         status.downlinkTotal
                     )
+                    handleTrafficStats(
+                        status.uplink,
+                        status.downlink,
+                        status.uplinkTotal,
+                        status.downlinkTotal
+                    )
                 }
             }, options)
 
@@ -308,12 +426,9 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    @Synchronized
-    private fun stopTunnel() {
+    private fun releaseTunnelResources() {
         isRunning = false
-        connectedTimeMillis = 0L
-        VpnEvents.sendStatus("disconnecting")
-        VpnEvents.log("Service", "Остановка сетевого шлюза linkpc...")
+        isStarting = false
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
@@ -356,11 +471,24 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lastTargetNet = null
         lastInterfaceName = null
         lastInterfaceIndex = -1
+    }
 
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (e: Exception) {
-            Log.w(TAG, "stopForeground error", e)
+    @Synchronized
+    private fun stopTunnel() {
+        isPaused = false
+        connectedTimeMillis = 0L
+        VpnEvents.sendStatus("disconnecting")
+        VpnEvents.log("Service", "Остановка сетевого шлюза linkpc...")
+
+        releaseTunnelResources()
+        resetTrafficCounters()
+
+        synchronized(notificationLock) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (e: Exception) {
+                Log.w(TAG, "stopForeground error", e)
+            }
         }
 
         VpnEvents.sendStatus("disconnected")
@@ -369,8 +497,70 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         stopSelf()
     }
 
+    @Synchronized
+    private fun pauseTunnel() {
+        if (isPaused && !isRunning && !isStarting) {
+            ensureForegroundNotification(buildPausedNotification(pausedTotalDown, pausedTotalUp))
+            return
+        }
+        if (!isRunning && !isStarting) return
+
+        pausedTotalDown = lastNotifTotalDown
+        pausedTotalUp = lastNotifTotalUp
+        isPaused = true
+        connectedTimeMillis = 0L
+
+        VpnEvents.sendStatus("disconnecting")
+        VpnEvents.log("Service", "Постановка шлюза linkpc на паузу...")
+
+        releaseTunnelResources()
+
+        VpnEvents.sendStatus("disconnected")
+        VpnEvents.log("Service", "Шлюз linkpc приостановлен (пауза)")
+        ensureForegroundNotification(buildPausedNotification(pausedTotalDown, pausedTotalUp))
+    }
+
+    @Synchronized
+    private fun resumeTunnel() {
+        restoreSavedSessionMeta()
+        val config = activeConfig
+        if (config.isNullOrBlank()) {
+            VpnEvents.log("Service", "Нет конфигурации для возобновления туннеля", level = "warn")
+            stopTunnel()
+            return
+        }
+        VpnEvents.log("Service", "Возобновление работы шлюза linkpc из уведомления")
+        startTunnel(config)
+    }
+
+    @Synchronized
+    private fun reconnectTunnel() {
+        restoreSavedSessionMeta()
+        val config = activeConfig
+        if (config.isNullOrBlank()) {
+            VpnEvents.log("Service", "Нет конфигурации для переподключения", level = "warn")
+            stopTunnel()
+            return
+        }
+        isPaused = false
+        connectedTimeMillis = 0L
+        VpnEvents.sendStatus("connecting")
+        VpnEvents.log("Service", "Переподключение сетевого шлюза linkpc...")
+        ensureForegroundNotification(buildConnectingNotification())
+        releaseTunnelResources()
+        startTunnel(config)
+    }
+
     override fun onDestroy() {
-        stopTunnel()
+        if (isRunning || isStarting || isPaused || commandServer != null || vpnInterface != null) {
+            stopTunnel()
+        } else {
+            synchronized(notificationLock) {
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {}
+            }
+        }
         super.onDestroy()
     }
 
@@ -922,10 +1112,138 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         VpnEvents.log("libbox", message)
     }
 
+    private fun saveSessionMeta(config: String, routingMode: String?) {
+        activeConfig = config
+        if (!routingMode.isNullOrBlank()) {
+            activeRoutingMode = routingMode
+        }
+        try {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().apply {
+                putString(KEY_LAST_CONFIG, config)
+                if (!activeRoutingMode.isNullOrBlank()) {
+                    putString(KEY_LAST_ROUTING_MODE, activeRoutingMode)
+                }
+                apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun restoreSavedSessionMeta() {
+        if (!activeConfig.isNullOrBlank() && !activeRoutingMode.isNullOrBlank()) return
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (activeConfig.isNullOrBlank()) {
+                activeConfig = prefs.getString(KEY_LAST_CONFIG, null)
+            }
+            if (activeRoutingMode.isNullOrBlank()) {
+                activeRoutingMode = prefs.getString(KEY_LAST_ROUTING_MODE, null)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun resetTrafficCounters() {
+        lastNotifTotalUp = 0L
+        lastNotifTotalDown = 0L
+        lastNotifSampleTimeMs = 0L
+        lastNotifUpdateTimeMs = 0L
+        lastDisplayedDownBps = -1L
+        lastDisplayedUpBps = -1L
+        lastDisplayedTotalSum = -1L
+    }
+
+    private fun handleTrafficStats(
+        rawUpSpeed: Long,
+        rawDownSpeed: Long,
+        totalUp: Long,
+        totalDown: Long
+    ) {
+        if (!isRunning || isPaused) return
+
+        val nowMs = SystemClock.elapsedRealtime()
+        val lastUpdate = lastNotifUpdateTimeMs
+        if (lastUpdate != 0L && nowMs - lastUpdate < 1000L) {
+            return
+        }
+
+        val prevSampleTime = lastNotifSampleTimeMs
+        var downBps = 0L
+        var upBps = 0L
+
+        if (prevSampleTime > 0L) {
+            val elapsedSec = (nowMs - prevSampleTime) / 1000.0
+            if (elapsedSec > 0.1 && elapsedSec < 15.0) {
+                val deltaDown = if (totalDown >= lastNotifTotalDown) totalDown - lastNotifTotalDown else 0L
+                val deltaUp = if (totalUp >= lastNotifTotalUp) totalUp - lastNotifTotalUp else 0L
+                downBps = (deltaDown / elapsedSec).toLong()
+                upBps = (deltaUp / elapsedSec).toLong()
+            } else {
+                if (rawDownSpeed > 0L) downBps = rawDownSpeed
+                if (rawUpSpeed > 0L) upBps = rawUpSpeed
+            }
+        } else {
+            if (rawDownSpeed > 0L) downBps = rawDownSpeed
+            if (rawUpSpeed > 0L) upBps = rawUpSpeed
+        }
+
+        lastNotifSampleTimeMs = nowMs
+        lastNotifTotalDown = totalDown
+        lastNotifTotalUp = totalUp
+
+        val totalSum = totalDown + totalUp
+        val hasChanged = downBps > 0L || upBps > 0L ||
+            lastDisplayedDownBps != downBps || lastDisplayedUpBps != upBps ||
+            totalSum != lastDisplayedTotalSum
+        if (!hasChanged && lastUpdate != 0L) {
+            return
+        }
+
+        val isScreenOn = powerManager?.isInteractive ?: true
+        if (!isScreenOn && lastUpdate != 0L && nowMs - lastUpdate < 5000L) {
+            return
+        }
+
+        lastNotifUpdateTimeMs = nowMs
+        lastDisplayedDownBps = downBps
+        lastDisplayedUpBps = upBps
+        lastDisplayedTotalSum = totalSum
+
+        val notification = buildConnectedNotification(downBps, upBps, totalDown, totalUp)
+        synchronized(notificationLock) {
+            if (!isRunning || isPaused) return
+            updateForegroundNotification(notification)
+        }
+    }
+
+    private fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0.0 Кбит/с"
+        val bitsPerSec = bytesPerSec * 8.0
+        return when {
+            bitsPerSec < 1_000_000.0 -> String.format(Locale.US, "%.1f Кбит/с", bitsPerSec / 1_000.0)
+            bitsPerSec < 1_000_000_000.0 -> String.format(Locale.US, "%.1f Мбит/с", bitsPerSec / 1_000_000.0)
+            else -> String.format(Locale.US, "%.1f Гбит/с", bitsPerSec / 1_000_000_000.0)
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var idx = 0
+        while (value >= 1024.0 && idx < units.lastIndex) {
+            value /= 1024.0
+            idx++
+        }
+        return if (idx == 0) {
+            "$bytes B"
+        } else {
+            String.format(Locale.US, "%.1f %s", value, units[idx])
+        }
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val name = "Состояние шлюза linkpc"
-            val descriptionText = "Уведомления о работе защищенного сетевого туннеля"
+            val descriptionText = "Уведомления о работе защищенного сетевого туннеля и трафике"
             val importance = NotificationManager.IMPORTANCE_LOW
             val channel = NotificationChannel(CHANNEL_ID, name, importance).apply {
                 description = descriptionText
@@ -941,7 +1259,24 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return if (icon != 0) icon else android.R.drawable.sym_def_app_icon
     }
 
-    private fun buildForegroundNotification(contentText: String): Notification {
+    private fun createActionPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, LinkpcVpnService::class.java).apply {
+            this.action = action
+        }
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, requestCode, intent, flags)
+        } else {
+            PendingIntent.getService(this, requestCode, intent, flags)
+        }
+    }
+
+    private fun baseNotificationBuilder(
+        title: String,
+        contentText: String,
+        bigText: String? = null,
+        accentColor: Int = 0xFF00F0FF.toInt()
+    ): NotificationCompat.Builder {
         createNotificationChannel()
 
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
@@ -951,48 +1286,165 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         val pendingIntent = PendingIntent.getActivity(
             this,
-            0,
+            REQ_CODE_OPEN_APP,
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .setSmallIcon(getAppIcon())
+            .setColor(accentColor)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+
+        if (!bigText.isNullOrBlank()) {
+            builder.setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(title)
+                    .bigText(bigText)
+            )
         }
 
         return builder
-            .setContentTitle("linkpc — Защищенное соединение")
-            .setContentText(contentText)
-            .setSmallIcon(getAppIcon())
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
+    }
+
+    private fun buildConnectingNotification(): Notification {
+        return baseNotificationBuilder(
+            title = "linkpc • Подключение...",
+            contentText = "Инициализация защищенного туннеля...",
+            accentColor = 0xFF00F0FF.toInt()
+        )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Отключить",
+                createActionPendingIntent(ACTION_STOP, REQ_CODE_STOP)
+            )
             .build()
     }
 
-    private fun ensureForegroundNotification(contentText: String) {
-        val notification = buildForegroundNotification(contentText)
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+    private fun buildDisconnectingNotification(): Notification {
+        return baseNotificationBuilder(
+            title = "linkpc • Отключение...",
+            contentText = "Завершение работы сетевого шлюза...",
+            accentColor = 0xFF64748B.toInt()
+        ).build()
+    }
+
+    private fun buildConnectedNotification(
+        downSpeedBps: Long,
+        upSpeedBps: Long,
+        totalDown: Long,
+        totalUp: Long
+    ): Notification {
+        val modeLabel = when (activeRoutingMode) {
+            "smart_ru_direct" -> "Умный режим"
+            "route_all" -> "Весь трафик"
+            else -> "Защищено"
+        }
+        val downSpeedStr = formatSpeed(downSpeedBps)
+        val upSpeedStr = formatSpeed(upSpeedBps)
+        val totalDownStr = formatBytes(totalDown)
+        val totalUpStr = formatBytes(totalUp)
+        val totalAllStr = formatBytes(totalDown + totalUp)
+
+        val compactText = "↓ $downSpeedStr  ↑ $upSpeedStr • $totalAllStr"
+        val expandedText = buildString {
+            append("↓ Входящий: ").append(downSpeedStr).append(" (").append(totalDownStr).append(")\n")
+            append("↑ Исходящий: ").append(upSpeedStr).append(" (").append(totalUpStr).append(")\n")
+            append("Всего за сессию: ").append(totalAllStr)
+        }
+
+        return baseNotificationBuilder(
+            title = "linkpc • $modeLabel",
+            contentText = compactText,
+            bigText = expandedText,
+            accentColor = 0xFF10B981.toInt()
+        )
+            .apply {
+                if (connectedTimeMillis > 0L) {
+                    setWhen(connectedTimeMillis)
+                    setShowWhen(true)
+                    setUsesChronometer(true)
+                }
             }
-        } catch (e: Throwable) {
-            Log.w(TAG, "startForeground with SPECIAL_USE failed, falling back to standard startForeground", e)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Пауза",
+                createActionPendingIntent(ACTION_PAUSE, REQ_CODE_PAUSE)
+            )
+            .addAction(
+                android.R.drawable.ic_popup_sync,
+                "Рестарт",
+                createActionPendingIntent(ACTION_RECONNECT, REQ_CODE_RECONNECT)
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Отключить",
+                createActionPendingIntent(ACTION_STOP, REQ_CODE_STOP)
+            )
+            .build()
+    }
+
+    private fun buildPausedNotification(totalDown: Long, totalUp: Long): Notification {
+        val totalDownStr = formatBytes(totalDown)
+        val totalUpStr = formatBytes(totalUp)
+        val totalAllStr = formatBytes(totalDown + totalUp)
+        val compactText = "Туннель приостановлен • Трафик: $totalAllStr"
+        val expandedText = buildString {
+            append("Защищенный туннель временно на паузе.\n")
+            append("Накоплено до паузы: ↓ ").append(totalDownStr)
+                .append("  ↑ ").append(totalUpStr)
+                .append(" (Всего: ").append(totalAllStr).append(")")
+        }
+
+        return baseNotificationBuilder(
+            title = "linkpc • На паузе",
+            contentText = compactText,
+            bigText = expandedText,
+            accentColor = 0xFFF59E0B.toInt()
+        )
+            .addAction(
+                android.R.drawable.ic_media_play,
+                "Возобновить",
+                createActionPendingIntent(ACTION_RESUME, REQ_CODE_RESUME)
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Отключить",
+                createActionPendingIntent(ACTION_STOP, REQ_CODE_STOP)
+            )
+            .build()
+    }
+
+    private fun ensureForegroundNotification(notification: Notification) {
+        synchronized(notificationLock) {
             try {
-                startForeground(NOTIFICATION_ID, notification)
-            } catch (e2: Throwable) {
-                Log.e(TAG, "Fallback startForeground also failed", e2)
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "startForeground with SPECIAL_USE failed, falling back to standard startForeground", e)
+                try {
+                    startForeground(NOTIFICATION_ID, notification)
+                } catch (e2: Throwable) {
+                    Log.e(TAG, "Fallback startForeground also failed", e2)
+                }
             }
         }
     }
 
-    private fun updateForegroundNotification(contentText: String) {
+    private fun updateForegroundNotification(notification: Notification) {
         try {
-            val notification = buildForegroundNotification(contentText)
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.notify(NOTIFICATION_ID, notification)
         } catch (e: Throwable) {
