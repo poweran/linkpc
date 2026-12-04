@@ -1080,9 +1080,11 @@ class _HomeScreenState extends State<HomeScreen>
             child: Row(
               children: [
                 LogToggleSwitch(
-                  label: 'ГРУПП.',
+                  icon: Icons.dynamic_feed_rounded,
+                  tooltip: 'Группировка',
                   value: _miniGroupSimilar,
-                  activeColor: AppColors.neonEmerald,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   compact: true,
                   onChanged: (val) {
                     setState(() {
@@ -1094,9 +1096,11 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 const SizedBox(width: 6),
                 LogToggleSwitch(
-                  label: 'ТАЙМЛАЙН',
+                  icon: Icons.timeline_rounded,
+                  tooltip: 'Таймлайн',
                   value: _miniGroupTimeline,
-                  activeColor: AppColors.skyBlue,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   compact: true,
                   enabled: _miniGroupSimilar,
                   onChanged: (val) {
@@ -1109,9 +1113,11 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 const SizedBox(width: 6),
                 LogToggleSwitch(
-                  label: 'КОМПАКТ',
+                  icon: Icons.density_small_rounded,
+                  tooltip: 'Компактный вид',
                   value: _miniCompactMode,
-                  activeColor: AppColors.cyberCyan,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   compact: true,
                   onChanged: (val) {
                     setState(() => _miniCompactMode = val);
@@ -1120,9 +1126,11 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 const SizedBox(width: 6),
                 LogToggleSwitch(
-                  label: 'СЖАТИЕ',
+                  icon: Icons.compress_rounded,
+                  tooltip: 'Сжатие повторов',
                   value: _miniFoldContext,
-                  activeColor: AppColors.hologramPurple,
+                  activeColor: AppColors.textPrimary,
+                  activeBorderColor: AppColors.textSecondary,
                   compact: true,
                   onChanged: (val) {
                     setState(() => _miniFoldContext = val);
