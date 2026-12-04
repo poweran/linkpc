@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +14,7 @@ import '../../core/services/api_service.dart';
 import '../../core/services/ping_service.dart';
 import '../../core/services/speed_test_service.dart';
 import '../../core/services/storage_service.dart';
+import '../../core/services/update_service.dart';
 import '../../core/services/vpn_service.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/utils/log_compactor.dart';
@@ -58,6 +60,8 @@ class _HomeScreenState extends State<HomeScreen>
   StreamSubscription<VpnStatus>? _statusSub;
   StreamSubscription<TrafficStats>? _trafficSub;
   StreamSubscription<LogEntry>? _logsSub;
+  StreamSubscription<UpdateState>? _updateSub;
+  UpdateState _updateState = UpdateService.state;
   Timer? _miniRevealTimer;
   final List<LogEntry> _miniRevealQueue = [];
   List<LogEntry> _recentLogs = [];
@@ -127,6 +131,7 @@ class _HomeScreenState extends State<HomeScreen>
       _onMeasurementConditionsChanged();
       if (isActive) {
         _loadNativeMiniLogs();
+        UpdateService.onAppResumed();
       }
     }
   }
@@ -246,6 +251,13 @@ class _HomeScreenState extends State<HomeScreen>
     _routingMode = StorageService.getRoutingMode();
     _status = VpnService.status;
     _traffic = VpnService.traffic;
+    _updateState = UpdateService.state;
+
+    _updateSub = UpdateService.stateStream.listen((state) {
+      if (mounted) {
+        setState(() => _updateState = state);
+      }
+    });
 
     _statusSub = VpnService.statusStream.listen((status) {
       if (mounted) {
@@ -459,6 +471,7 @@ class _HomeScreenState extends State<HomeScreen>
     _statusSub?.cancel();
     _trafficSub?.cancel();
     _logsSub?.cancel();
+    _updateSub?.cancel();
     _miniRevealTimer?.cancel();
     _stopPingTimer();
     _cancelAndCloseConnections();
@@ -489,6 +502,8 @@ class _HomeScreenState extends State<HomeScreen>
                         : 'Полный туннель • Весь трафик')
                     : 'Шлюз готов к подключению',
               ),
+
+              if (_shouldShowUpdateBanner()) _buildUpdateBanner(),
 
               // Scrollable Main Content
               Expanded(
@@ -750,10 +765,148 @@ class _HomeScreenState extends State<HomeScreen>
               IconButton(
                 onPressed: _openSettings,
                 tooltip: 'Настройки',
-                icon: const Icon(Icons.tune_rounded, color: AppColors.textSecondary, size: 22),
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    const Icon(Icons.tune_rounded, color: AppColors.textSecondary, size: 22),
+                    if (_updateState.status == UpdateStatus.available ||
+                        _updateState.status == UpdateStatus.readyToInstall ||
+                        _updateState.status == UpdateStatus.permissionRequired)
+                      Positioned(
+                        right: -2,
+                        top: -2,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: _updateState.status == UpdateStatus.permissionRequired
+                                ? AppColors.warning
+                                : AppColors.neonEmerald,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+
+  bool _shouldShowUpdateBanner() {
+    switch (_updateState.status) {
+      case UpdateStatus.available:
+      case UpdateStatus.downloading:
+      case UpdateStatus.readyToInstall:
+      case UpdateStatus.installing:
+      case UpdateStatus.permissionRequired:
+        return true;
+      case UpdateStatus.idle:
+      case UpdateStatus.checking:
+      case UpdateStatus.upToDate:
+      case UpdateStatus.error:
+        return false;
+    }
+  }
+
+  Widget _buildUpdateBanner() {
+    final status = _updateState.status;
+    final release = _updateState.availableRelease;
+    final isPermission = status == UpdateStatus.permissionRequired;
+    final accent = isPermission
+        ? AppColors.warning
+        : (status == UpdateStatus.readyToInstall || status == UpdateStatus.available
+            ? AppColors.neonEmerald
+            : AppColors.cyberCyan);
+
+    String title = _updateState.message ?? 'Доступно обновление';
+    String? actionLabel;
+    VoidCallback? onAction;
+
+    if (status == UpdateStatus.available && release != null) {
+      actionLabel = Platform.isIOS ? 'ОТКРЫТЬ' : 'ОБНОВИТЬ';
+      onAction = () => UpdateService.downloadAndInstall(autoInstall: true);
+    } else if (status == UpdateStatus.readyToInstall) {
+      actionLabel = 'УСТАНОВИТЬ';
+      onAction = () => UpdateService.installDownloadedUpdate();
+    } else if (status == UpdateStatus.permissionRequired) {
+      actionLabel = 'РАЗРЕШИТЬ';
+      onAction = () => UpdateService.openInstallPermissionSettings();
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      decoration: BoxDecoration(
+        color: accent.withOpacity(0.08),
+        border: Border(
+          bottom: BorderSide(color: accent.withOpacity(0.45), width: 1),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isPermission
+                    ? Icons.security_update_warning_rounded
+                    : (status == UpdateStatus.downloading || status == UpdateStatus.installing
+                        ? Icons.downloading_rounded
+                        : Icons.system_update_rounded),
+                color: accent,
+                size: 16,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    fontFamily: 'monospace',
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (actionLabel != null && onAction != null) ...[
+                const SizedBox(width: 8),
+                InkWell(
+                  onTap: onAction,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: accent.withOpacity(0.16),
+                      border: Border.all(color: accent),
+                    ),
+                    child: Text(
+                      actionLabel,
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (status == UpdateStatus.downloading) ...[
+            const SizedBox(height: 6),
+            LinearProgressIndicator(
+              value: _updateState.totalBytes > 0 ? _updateState.progress : null,
+              backgroundColor: AppColors.voidBlack,
+              valueColor: AlwaysStoppedAnimation<Color>(accent),
+              minHeight: 3,
+            ),
+          ],
         ],
       ),
     );

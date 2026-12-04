@@ -32,6 +32,24 @@ class StorageService {
     await _prefs?.setBool(AppConstants.prefAutoConnect, val);
   }
 
+  static bool getAutoUpdate() {
+    return _prefs?.getBool(AppConstants.prefAutoUpdate) ?? true;
+  }
+
+  static Future<void> setAutoUpdate(bool val) async {
+    await _prefs?.setBool(AppConstants.prefAutoUpdate, val);
+  }
+
+  static DateTime? getLastUpdateCheck() {
+    final ms = _prefs?.getInt(AppConstants.prefLastUpdateCheck);
+    if (ms == null || ms <= 0) return null;
+    return DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
+  static Future<void> setLastUpdateCheck(DateTime dt) async {
+    await _prefs?.setInt(AppConstants.prefLastUpdateCheck, dt.millisecondsSinceEpoch);
+  }
+
   static String? getCachedConfig() {
     return _prefs?.getString(AppConstants.prefCachedConfig);
   }

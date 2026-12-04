@@ -7,6 +7,7 @@ import 'core/models/log_entry.dart';
 import 'core/services/api_service.dart';
 import 'core/services/log_service.dart';
 import 'core/services/storage_service.dart';
+import 'core/services/update_service.dart';
 import 'core/services/vpn_service.dart';
 
 class LinkpcHttpOverrides extends HttpOverrides {
@@ -30,6 +31,7 @@ void main() async {
   await StorageService.init();
   await LogService.init();
   VpnService.init();
+  UpdateService.init();
 
   // Ensure system proxy is reverted when application exits
   if (!Platform.isWindows && !Platform.isAndroid && !Platform.isIOS) {

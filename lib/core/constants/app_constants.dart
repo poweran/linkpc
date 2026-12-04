@@ -3,7 +3,7 @@ class AppConstants {
 
   /// Injected at compile-time via: flutter build ... --dart-define=APP_VERSION=v1.0.20
   /// Defaults to latest tag if not provided during build
-  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.85');
+  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.86');
 
   /// Clean semantic version without 'v' prefix (e.g. '1.0.17')
   static String get appVersion =>
@@ -22,16 +22,25 @@ class AppConstants {
   static const String pingTargetHost = 'vless.linkpc.net';
   static const String supportTelegram = 'https://t.me/InfinitySupport';
   static const String webCabinetUrl = 'https://vless.linkpc.net/cabinet';
+  static const String githubOwner = 'poweran';
+  static const String githubRepo = 'linkpc';
+  static const String githubReleasesApiUrl =
+      'https://api.github.com/repos/$githubOwner/$githubRepo/releases?per_page=15';
+  static const String githubLatestReleaseUrl =
+      'https://github.com/$githubOwner/$githubRepo/releases/latest';
 
   // Method Channels (Flutter <-> Native libbox)
   static const String tunnelChannel = 'net.linkpc.client/tunnel';
   static const String eventChannel = 'net.linkpc.client/events';
+  static const String updateChannel = 'net.linkpc.client/update';
 
   // Preferences Keys
   static const String prefUserToken = 'linkpc_user_token';
   static const String prefSubUrl = 'linkpc_sub_url';
   static const String prefRoutingMode = 'linkpc_routing_mode';
   static const String prefAutoConnect = 'linkpc_auto_connect';
+  static const String prefAutoUpdate = 'linkpc_auto_update';
+  static const String prefLastUpdateCheck = 'linkpc_last_update_check';
   static const String prefCachedConfig = 'linkpc_cached_config';
   static const String prefLastPing = 'linkpc_last_ping';
   static const String prefDesktopMode = 'linkpc_desktop_mode';

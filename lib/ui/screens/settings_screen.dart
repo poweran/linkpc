@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/services/storage_service.dart';
+import '../../core/services/update_service.dart';
 import '../widgets/cyber_card.dart';
 import 'import_screen.dart';
 import 'logs_screen.dart';
@@ -19,6 +21,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _routingMode = AppConstants.routeModeSmart;
   String _desktopMode = AppConstants.desktopModeTun;
   bool _autoConnect = false;
+  bool _autoUpdate = true;
+  UpdateState _updateState = UpdateService.state;
+  StreamSubscription<UpdateState>? _updateSub;
 
   @override
   void initState() {
@@ -26,6 +31,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _routingMode = StorageService.getRoutingMode();
     _desktopMode = StorageService.getDesktopMode();
     _autoConnect = StorageService.getAutoConnect();
+    _autoUpdate = StorageService.getAutoUpdate();
+    _updateState = UpdateService.state;
+    _updateSub = UpdateService.stateStream.listen((state) {
+      if (mounted) {
+        setState(() => _updateState = state);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _updateSub?.cancel();
+    super.dispose();
   }
 
   Future<void> _setRoutingMode(String mode) async {
@@ -41,6 +59,126 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _toggleAutoConnect(bool val) async {
     setState(() => _autoConnect = val);
     await StorageService.setAutoConnect(val);
+  }
+
+  Future<void> _toggleAutoUpdate(bool val) async {
+    setState(() => _autoUpdate = val);
+    await StorageService.setAutoUpdate(val);
+    if (val && !_updateState.isBusy) {
+      UpdateService.checkForUpdates();
+    }
+  }
+
+  String _formatUpdateMb(int bytes) {
+    return (bytes / (1024 * 1024)).toStringAsFixed(1);
+  }
+
+  Widget _buildUpdateActionButton() {
+    final status = _updateState.status;
+    final release = _updateState.availableRelease;
+
+    if (status == UpdateStatus.checking ||
+        status == UpdateStatus.downloading ||
+        status == UpdateStatus.installing) {
+      return OutlinedButton.icon(
+        onPressed: null,
+        icon: const SizedBox(
+          width: 14,
+          height: 14,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: AppColors.cyberCyan,
+          ),
+        ),
+        label: Text(
+          status == UpdateStatus.checking
+              ? 'ПРОВЕРКА ОБНОВЛЕНИЙ...'
+              : (status == UpdateStatus.downloading
+                  ? 'ЗАГРУЗКА ${(_updateState.progress * 100).round()}%...'
+                  : 'УСТАНОВКА ОБНОВЛЕНИЯ...'),
+          style: const TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.bold,
+            fontFamily: 'monospace',
+          ),
+        ),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: AppColors.cyberCyan,
+          disabledForegroundColor: AppColors.cyberCyan.withOpacity(0.8),
+          side: BorderSide(color: AppColors.cyberCyan.withOpacity(0.45)),
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+        ),
+      );
+    }
+
+    if (status == UpdateStatus.permissionRequired) {
+      return OutlinedButton.icon(
+        onPressed: () => UpdateService.openInstallPermissionSettings(),
+        icon: const Icon(Icons.security_update_good_rounded, size: 16, color: AppColors.warning),
+        label: const Text(
+          'РАЗРЕШИТЬ УСТАНОВКУ ОБНОВЛЕНИЙ',
+          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+        ),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: AppColors.warning,
+          side: const BorderSide(color: AppColors.warning),
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+        ),
+      );
+    }
+
+    if (status == UpdateStatus.readyToInstall && release != null) {
+      return OutlinedButton.icon(
+        onPressed: () => UpdateService.installDownloadedUpdate(),
+        icon: const Icon(Icons.system_update_rounded, size: 16, color: AppColors.neonEmerald),
+        label: Text(
+          'УСТАНОВИТЬ ${release.displayVersion}',
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+        ),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: AppColors.neonEmerald,
+          side: const BorderSide(color: AppColors.neonEmerald),
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+        ),
+      );
+    }
+
+    if (status == UpdateStatus.available && release != null) {
+      return OutlinedButton.icon(
+        onPressed: () => UpdateService.downloadAndInstall(autoInstall: true),
+        icon: const Icon(Icons.download_rounded, size: 16, color: AppColors.neonEmerald),
+        label: Text(
+          Platform.isIOS
+              ? 'ОТКРЫТЬ РЕЛИЗ ${release.displayVersion}'
+              : 'ОБНОВИТЬ ДО ${release.displayVersion}',
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+        ),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: AppColors.neonEmerald,
+          side: const BorderSide(color: AppColors.neonEmerald),
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+        ),
+      );
+    }
+
+    return OutlinedButton.icon(
+      onPressed: () => UpdateService.checkForUpdates(manual: true),
+      icon: const Icon(Icons.refresh_rounded, size: 16, color: AppColors.cyberCyan),
+      label: const Text(
+        'ПРОВЕРИТЬ ОБНОВЛЕНИЯ',
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+      ),
+      style: OutlinedButton.styleFrom(
+        foregroundColor: AppColors.cyberCyan,
+        side: const BorderSide(color: AppColors.border),
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+      ),
+    );
   }
 
   @override
@@ -209,23 +347,141 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           CyberCard(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: SwitchListTile(
-              value: _autoConnect,
-              onChanged: _toggleAutoConnect,
-              activeColor: AppColors.cyberCyan,
-              title: const Text(
-                'Автоподключение',
-                style: TextStyle(
-                  color: AppColors.textPrimary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                  fontFamily: 'monospace',
+            child: Column(
+              children: [
+                SwitchListTile(
+                  value: _autoConnect,
+                  onChanged: _toggleAutoConnect,
+                  activeColor: AppColors.cyberCyan,
+                  title: const Text(
+                    'Автоподключение',
+                    style: TextStyle(
+                      color: AppColors.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Автоматически запускать шлюз при открытии приложения',
+                    style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
+                  ),
                 ),
-              ),
-              subtitle: const Text(
-                'Автоматически запускать шлюз при открытии приложения',
-                style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
-              ),
+                const Divider(height: 1, color: AppColors.border),
+                SwitchListTile(
+                  value: _autoUpdate,
+                  onChanged: _toggleAutoUpdate,
+                  activeColor: AppColors.cyberCyan,
+                  title: const Text(
+                    'Автообновление',
+                    style: TextStyle(
+                      color: AppColors.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Автоматически скачивать и устанавливать новые версии с GitHub при появлении релиза',
+                    style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          // Updates Section
+          const Text(
+            'ОБНОВЛЕНИЕ ПРИЛОЖЕНИЯ',
+            style: TextStyle(
+              color: AppColors.cyberCyan,
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+              fontFamily: 'monospace',
+              letterSpacing: 0.6,
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          CyberCard(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Текущая версия: ${AppConstants.displayVersion}',
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                    if (_updateState.availableRelease != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: AppColors.neonEmerald.withOpacity(0.14),
+                          border: Border.all(color: AppColors.neonEmerald.withOpacity(0.6)),
+                        ),
+                        child: Text(
+                          _updateState.availableRelease!.displayVersion,
+                          style: const TextStyle(
+                            color: AppColors.neonEmerald,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _updateState.errorMessage ??
+                      _updateState.message ??
+                      (_autoUpdate
+                          ? 'Автоматическая проверка обновлений GitHub включена'
+                          : 'Автообновление отключено — проверка только вручную'),
+                  style: TextStyle(
+                    color: _updateState.status == UpdateStatus.error
+                        ? AppColors.error
+                        : (_updateState.status == UpdateStatus.permissionRequired
+                            ? AppColors.warning
+                            : AppColors.textMuted),
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+                if (_updateState.status == UpdateStatus.downloading) ...[
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(
+                    value: _updateState.totalBytes > 0 ? _updateState.progress : null,
+                    backgroundColor: AppColors.voidBlack,
+                    valueColor: const AlwaysStoppedAnimation<Color>(AppColors.cyberCyan),
+                    minHeight: 4,
+                  ),
+                  if (_updateState.totalBytes > 0) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_formatUpdateMb(_updateState.downloadedBytes)} / ${_formatUpdateMb(_updateState.totalBytes)} MB',
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 10,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ],
+                ],
+                const SizedBox(height: 12),
+                _buildUpdateActionButton(),
+              ],
             ),
           ),
 
