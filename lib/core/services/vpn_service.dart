@@ -587,6 +587,15 @@ class VpnService {
             if (t['type'] == 'httpupgrade' && t['path'] == '/xhttp') {
               t['path'] = '/xhttp-up';
             }
+            if (obType == 'vless' && t['type'] == 'httpupgrade') {
+              ob['multiplex'] ??= {
+                'enabled': true,
+                'protocol': 'h2mux',
+                'max_connections': 4,
+                'min_streams': 4,
+                'padding': false,
+              };
+            }
             if (t['type'] == 'http') {
               t['idle_timeout'] ??= '15s';
               t['ping_timeout'] ??= '15s';

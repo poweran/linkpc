@@ -88,6 +88,33 @@ void main() {
       expect(cacheFile['path'], '/tmp/linkpc/cache.db');
     });
 
+    test('injects h2mux multiplex defaults for vless httpupgrade outbounds', () {
+      final raw = jsonEncode({
+        'dns': {'servers': [], 'rules': []},
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'type': 'vless',
+            'transport': {'type': 'httpupgrade', 'path': '/xhttp'},
+          },
+        ],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeSmart),
+      ) as Map<String, dynamic>;
+
+      final vless = (prepared['outbounds'] as List).first as Map<String, dynamic>;
+      expect((vless['transport'] as Map<String, dynamic>)['path'], '/xhttp-up');
+      final mux = vless['multiplex'] as Map<String, dynamic>;
+      expect(mux['enabled'], true);
+      expect(mux['protocol'], 'h2mux');
+      expect(mux['max_connections'], 4);
+      expect(mux['min_streams'], 4);
+      expect(mux['padding'], false);
+    });
+
     test('attaches domain_resolver to hostname DoH dns-remote and upgrades public UDP remote DNS to TCP', () {
       final rawWithHostDoh = jsonEncode({
         'dns': {
