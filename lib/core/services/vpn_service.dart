@@ -380,6 +380,7 @@ class VpnService {
     required String routingMode,
     bool enableTun = true,
     String? cacheFilePath,
+    bool enableAdBlock = true,
   }) {
     try {
       final map = json.decode(rawConfig) as Map<String, dynamic>;
@@ -499,7 +500,12 @@ class VpnService {
       }
       for (final srv in dnsServers) {
         if (srv is Map && srv['tag'] == 'dns-remote') {
-          final server = srv['server']?.toString() ?? '';
+          var server = srv['server']?.toString() ?? '';
+          if ((srv['type'] == 'udp' || srv['type'] == 'tcp') &&
+              (server == '1.1.1.1' || server == '1.0.0.1')) {
+            server = enableAdBlock ? '1.1.1.1' : '1.0.0.1';
+            srv['server'] = server;
+          }
           final isIp = InternetAddress.tryParse(server) != null;
           if (srv['type'] == 'https') {
             if (!isIp) {
@@ -537,6 +543,14 @@ class VpnService {
             "server": directDnsTag,
           });
         }
+        dns['rules'] = dnsRules;
+      } else if (routingMode == AppConstants.routeModeAll) {
+        // Strip server-injected RU direct DNS rules when user chooses Full Tunnel
+        final dnsRules = (dns['rules'] as List<dynamic>?) ?? [];
+        dnsRules.removeWhere((r) =>
+            r is Map &&
+            (directDnsTag == null || r['server'] == directDnsTag || r['server'] == 'dns-direct') &&
+            (r['domain_suffix'] is List || r['domain_keyword'] is List));
         dns['rules'] = dnsRules;
       }
       map['dns'] = dns;
@@ -678,6 +692,17 @@ class VpnService {
             "outbound": "direct"
           });
         }
+      } else {
+        // Full Tunnel mode: remove server-injected RU direct routing rules,
+        // keeping only panel domain, private LAN, and VPN server IP bypasses.
+        rules.removeWhere((r) =>
+            r is Map &&
+            r['outbound'] == 'direct' &&
+            (r['domain_suffix'] is List ||
+                r['domain_keyword'] is List ||
+                r['package_name'] is List ||
+                r['process_name'] is List ||
+                r['process_path_regex'] is List));
       }
 
       route['rules'] = rules;
@@ -839,11 +864,13 @@ class VpnService {
     );
 
     final cacheFilePath = await _resolveDesktopCacheFilePath();
+    final enableAdBlock = StorageService.getAdBlock();
     final processedConfig = prepareConfig(
       rawConfig,
       routingMode: routingMode,
       enableTun: isTun,
       cacheFilePath: cacheFilePath,
+      enableAdBlock: enableAdBlock,
     );
 
     // Desktop handling: Windows, macOS, Linux
@@ -1003,11 +1030,13 @@ class VpnService {
         );
         // Fallback to proxy mode
         final cacheFilePath = await _resolveDesktopCacheFilePath();
+        final enableAdBlock = StorageService.getAdBlock();
         final proxyConfig = prepareConfig(
           rawConfig,
           routingMode: routingMode,
           enableTun: false,
           cacheFilePath: cacheFilePath,
+          enableAdBlock: enableAdBlock,
         );
         final tempDir = await getTemporaryDirectory();
         final configFile = File('${tempDir.path}${Platform.pathSeparator}linkpc_config.json');

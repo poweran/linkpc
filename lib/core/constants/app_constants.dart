@@ -3,7 +3,7 @@ class AppConstants {
 
   /// Injected at compile-time via: flutter build ... --dart-define=APP_VERSION=v1.0.20
   /// Defaults to latest tag if not provided during build
-  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.93');
+  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.94');
 
   /// Clean semantic version without 'v' prefix (e.g. '1.0.17')
   static String get appVersion =>
@@ -38,6 +38,7 @@ class AppConstants {
   static const String prefUserToken = 'linkpc_user_token';
   static const String prefSubUrl = 'linkpc_sub_url';
   static const String prefRoutingMode = 'linkpc_routing_mode';
+  static const String prefAdBlock = 'linkpc_ad_block';
   static const String prefAutoConnect = 'linkpc_auto_connect';
   static const String prefAutoUpdate = 'linkpc_auto_update';
   static const String prefLastUpdateCheck = 'linkpc_last_update_check';

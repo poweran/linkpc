@@ -24,6 +24,14 @@ class StorageService {
     await _prefs?.setString(AppConstants.prefRoutingMode, mode);
   }
 
+  static bool getAdBlock() {
+    return _prefs?.getBool(AppConstants.prefAdBlock) ?? true;
+  }
+
+  static Future<void> setAdBlock(bool val) async {
+    await _prefs?.setBool(AppConstants.prefAdBlock, val);
+  }
+
   static bool getAutoConnect() {
     return _prefs?.getBool(AppConstants.prefAutoConnect) ?? false;
   }

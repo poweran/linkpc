@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/models/vpn_state.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/update_service.dart';
+import '../../core/services/vpn_service.dart';
 import '../widgets/cyber_card.dart';
 import 'import_screen.dart';
 import 'logs_screen.dart';
@@ -20,8 +22,10 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   String _routingMode = AppConstants.routeModeSmart;
   String _desktopMode = AppConstants.desktopModeTun;
+  bool _adBlock = true;
   bool _autoConnect = false;
   bool _autoUpdate = true;
+  bool _isApplyingTunnelSettings = false;
   UpdateState _updateState = UpdateService.state;
   StreamSubscription<UpdateState>? _updateSub;
 
@@ -30,6 +34,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.initState();
     _routingMode = StorageService.getRoutingMode();
     _desktopMode = StorageService.getDesktopMode();
+    _adBlock = StorageService.getAdBlock();
     _autoConnect = StorageService.getAutoConnect();
     _autoUpdate = StorageService.getAutoUpdate();
     _updateState = UpdateService.state;
@@ -46,9 +51,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
+  Future<void> _reapplyTunnelIfRunning() async {
+    if (!VpnService.status.isConnected || _isApplyingTunnelSettings) return;
+    final cachedConfig = StorageService.getCachedConfig();
+    if (cachedConfig == null || cachedConfig.isEmpty) return;
+
+    _isApplyingTunnelSettings = true;
+    try {
+      await VpnService.stopTunnel();
+      await Future.delayed(const Duration(milliseconds: 500));
+      await VpnService.startTunnel(cachedConfig, routingMode: _routingMode);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Настройки применены, туннель перезапущен'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    } finally {
+      _isApplyingTunnelSettings = false;
+    }
+  }
+
   Future<void> _setRoutingMode(String mode) async {
+    if (_routingMode == mode) return;
     setState(() => _routingMode = mode);
     await StorageService.setRoutingMode(mode);
+    await _reapplyTunnelIfRunning();
+  }
+
+  Future<void> _toggleAdBlock(bool val) async {
+    if (_adBlock == val) return;
+    setState(() => _adBlock = val);
+    await StorageService.setAdBlock(val);
+    await _reapplyTunnelIfRunning();
   }
 
   Future<void> _setDesktopMode(String mode) async {
@@ -263,6 +300,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
               ],
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          const Text(
+            'ФИЛЬТРАЦИЯ ТРАФИКА',
+            style: TextStyle(
+              color: AppColors.cyberCyan,
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+              fontFamily: 'monospace',
+              letterSpacing: 0.6,
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          CyberCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: SwitchListTile(
+              value: _adBlock,
+              onChanged: _toggleAdBlock,
+              activeColor: AppColors.cyberCyan,
+              title: const Text(
+                'Блокировка рекламы и трекеров',
+                style: TextStyle(
+                  color: AppColors.textPrimary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.bold,
+                  fontFamily: 'monospace',
+                ),
+              ),
+              subtitle: const Text(
+                'Отсекает рекламные и аналитические домены на DNS-уровне (OISD), ускоряя загрузку сайтов. Отключите при проблемах со ссылками.',
+                style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
+              ),
             ),
           ),
 

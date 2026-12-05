@@ -145,6 +145,72 @@ void main() {
 
       final remote = (prepared['dns']['servers'] as List).first as Map<String, dynamic>;
       expect(remote['type'], 'udp');
+      expect(remote['server'], '1.1.1.1');
+
+      final preparedNoAdBlock = jsonDecode(
+        VpnService.prepareConfig(
+          raw,
+          routingMode: AppConstants.routeModeSmart,
+          enableAdBlock: false,
+        ),
+      ) as Map<String, dynamic>;
+      final remoteClean = (preparedNoAdBlock['dns']['servers'] as List).first as Map<String, dynamic>;
+      expect(remoteClean['type'], 'udp');
+      expect(remoteClean['server'], '1.0.0.1');
+    });
+
+    test('strips server RU direct rules in route_all mode while preserving panel and server bypasses', () {
+      final raw = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'udp', 'server': '1.1.1.1', 'detour': 'proxy'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '77.88.8.8'},
+          ],
+          'rules': [
+            {'domain': ['vless.linkpc.net'], 'server': 'dns-direct'},
+            {'domain_suffix': ['ru', 'yandex.ru'], 'server': 'dns-direct'},
+            {'domain_keyword': ['yandex'], 'server': 'dns-direct'},
+          ],
+        },
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'type': 'vless',
+            'transport': {'type': 'httpupgrade', 'path': '/xhttp-up'},
+          },
+          {'tag': 'direct', 'type': 'direct'},
+        ],
+        'route': {
+          'rules': [
+            {'domain': ['vless.linkpc.net'], 'outbound': 'direct'},
+            {'domain_suffix': ['ru', 'yandex.ru'], 'outbound': 'direct'},
+            {'domain_keyword': ['yandex'], 'outbound': 'direct'},
+            {'ip_cidr': ['188.120.249.117/32'], 'outbound': 'direct'},
+          ],
+        },
+      });
+
+      final preparedAll = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeAll),
+      ) as Map<String, dynamic>;
+
+      final dnsRules = (preparedAll['dns']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(dnsRules.any((r) => r['domain_suffix'] != null || r['domain_keyword'] != null), isFalse);
+      expect(dnsRules.any((r) => r['domain'] is List && (r['domain'] as List).contains('vless.linkpc.net')), isTrue);
+
+      final routeRules = (preparedAll['route']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        routeRules.any((r) => r['outbound'] == 'direct' && (r['domain_suffix'] != null || r['domain_keyword'] != null)),
+        isFalse,
+      );
+      expect(
+        routeRules.any((r) => r['outbound'] == 'direct' && r['domain'] is List && (r['domain'] as List).contains('vless.linkpc.net')),
+        isTrue,
+      );
+      expect(
+        routeRules.any((r) => r['outbound'] == 'direct' && r['ip_cidr'] is List && (r['ip_cidr'] as List).contains('188.120.249.117/32')),
+        isTrue,
+      );
     });
 
     test('attaches domain_resolver to hostname DoH dns-remote and upgrades public UDP remote DNS to TCP', () {
