@@ -446,7 +446,10 @@ class UpdateService {
 
       final autoUpdate = StorageService.getAutoUpdate();
       if (autoUpdate && !Platform.isIOS) {
-        await downloadAndInstall(autoInstall: true);
+        await downloadAndInstall(
+          autoInstall: true,
+          installIfAlreadyDownloaded: false,
+        );
       }
 
       return release;
@@ -556,7 +559,10 @@ class UpdateService {
   }
 
   /// Downloads the available release asset and optionally installs it automatically.
-  static Future<void> downloadAndInstall({bool autoInstall = true}) async {
+  static Future<void> downloadAndInstall({
+    bool autoInstall = true,
+    bool installIfAlreadyDownloaded = true,
+  }) async {
     final release = _state.availableRelease;
     if (release == null) return;
 
@@ -570,7 +576,7 @@ class UpdateService {
     // If this exact file is already downloaded and valid, skip re-downloading
     final existingPath = _state.downloadedFilePath;
     if (existingPath != null && await _isValidDownloadedFile(existingPath, release)) {
-      if (autoInstall) {
+      if (autoInstall && installIfAlreadyDownloaded) {
         await installDownloadedUpdate();
       }
       return;
@@ -618,7 +624,7 @@ class UpdateService {
             message: 'Обновление ${release.displayVersion} готово к установке',
           ),
         );
-        if (autoInstall && (_canAutoInstallNow())) {
+        if (autoInstall && installIfAlreadyDownloaded && _canAutoInstallNow()) {
           await installDownloadedUpdate();
         }
         return;

@@ -1,7 +1,9 @@
 package net.linkpc.client
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -12,6 +14,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 
 class MainActivity: FlutterActivity() {
     private val TUNNEL_CHANNEL = "net.linkpc.client/tunnel"
@@ -156,18 +159,7 @@ class MainActivity: FlutterActivity() {
                         result.success("PERMISSION_REQUIRED")
                         return@setMethodCallHandler
                     }
-                    try {
-                        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, "application/vnd.android.package-archive")
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        startActivity(intent)
-                        result.success("STARTED")
-                    } catch (e: Exception) {
-                        result.error("INSTALL_ERROR", e.message, null)
-                    }
+                    installApkViaPackageInstaller(file, result)
                 }
                 else -> result.notImplemented()
             }
@@ -188,6 +180,94 @@ class MainActivity: FlutterActivity() {
             pendingConfig = null
             pendingRoutingMode = null
             pendingResult = null
+        }
+    }
+
+    private fun installApkViaPackageInstaller(file: File, result: MethodChannel.Result) {
+        Thread({
+            var session: PackageInstaller.Session? = null
+            var sessionId = -1
+            try {
+                val packageInstaller = packageManager.packageInstaller
+                for (existing in packageInstaller.mySessions) {
+                    try {
+                        packageInstaller.abandonSession(existing.sessionId)
+                    } catch (_: Exception) {}
+                }
+
+                val params = PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL
+                ).apply {
+                    setAppPackageName(packageName)
+                    setSize(file.length())
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                    }
+                }
+
+                sessionId = packageInstaller.createSession(params)
+                session = packageInstaller.openSession(sessionId)
+
+                FileInputStream(file).use { input ->
+                    session.openWrite("linkpc_update.apk", 0, file.length()).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                        }
+                        session.fsync(output)
+                    }
+                }
+
+                val callbackIntent = Intent(this, InstallResultReceiver::class.java)
+                val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    this,
+                    sessionId,
+                    callbackIntent,
+                    pendingFlags
+                )
+
+                session.commit(pendingIntent.intentSender)
+                session.close()
+                session = null
+
+                runOnUiThread {
+                    result.success("STARTED")
+                }
+            } catch (e: Exception) {
+                try {
+                    session?.abandon()
+                } catch (_: Exception) {}
+                VpnEvents.log(
+                    "Update",
+                    "PackageInstaller.Session недоступен (${e.message}), резервный запуск ACTION_VIEW",
+                    level = "warn"
+                )
+                runOnUiThread {
+                    launchApkViewFallback(file, result)
+                }
+            }
+        }, "linkpc-apk-install").start()
+    }
+
+    private fun launchApkViewFallback(file: File, result: MethodChannel.Result) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+            result.success("STARTED")
+        } catch (e: Exception) {
+            result.error("INSTALL_ERROR", e.message, null)
         }
     }
 
