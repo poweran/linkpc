@@ -425,8 +425,47 @@ class VpnService {
 
       map['inbounds'] = inbounds;
 
+      // Normalize outbounds transport path and apply fast mobile dialer/keepalive defaults
+      final muxOutboundTags = <String>{};
+      final outbounds = (map['outbounds'] as List<dynamic>?) ?? [];
+      for (final ob in outbounds) {
+        if (ob is Map) {
+          final obType = ob['type']?.toString() ?? '';
+          if (_dialerTunedOutboundTypes.contains(obType)) {
+            ob['tcp_keep_alive'] ??= '30s';
+            ob['tcp_keep_alive_interval'] ??= '15s';
+            ob['connect_timeout'] ??= '10s';
+          }
+          if (ob['transport'] is Map) {
+            final t = ob['transport'] as Map;
+            if (t['type'] == 'httpupgrade' && t['path'] == '/xhttp') {
+              t['path'] = '/xhttp-up';
+            }
+            if (obType == 'vless' && t['type'] == 'httpupgrade') {
+              ob['multiplex'] ??= {
+                'enabled': true,
+                'protocol': 'h2mux',
+                'max_connections': 4,
+                'min_streams': 4,
+                'padding': false,
+              };
+            }
+            if (t['type'] == 'http') {
+              t['idle_timeout'] ??= '15s';
+              t['ping_timeout'] ??= '15s';
+            }
+          }
+          if (ob['multiplex'] is Map && (ob['multiplex'] as Map)['enabled'] == true) {
+            final tag = ob['tag']?.toString();
+            if (tag != null && tag.isNotEmpty) {
+              muxOutboundTags.add(tag);
+            }
+          }
+        }
+      }
+
       // Ensure DNS servers do not have invalid detour: direct (causes fatal error in sing-box),
-      // keep DoH (https) or reliable TCP DNS for remote queries instead of slow UDP-over-stream,
+      // keep DoH (https) or reliable TCP DNS for non-mux queries, keep UDP over h2mux,
       // and enable expanded DNS cache.
       final dns = (map['dns'] as Map<String, dynamic>?) ?? {};
       dns['strategy'] = 'ipv4_only';
@@ -472,7 +511,11 @@ class VpnService {
               }
             }
           } else if (srv['type'] == 'udp' && _tcpCapableResolvers.contains(server)) {
-            srv['type'] = 'tcp';
+            final detour = srv['detour']?.toString();
+            final usesMux = detour != null && muxOutboundTags.contains(detour);
+            if (!usesMux) {
+              srv['type'] = 'tcp';
+            }
           }
         }
       }
@@ -572,38 +615,6 @@ class VpnService {
         });
       }
 
-      // Normalize outbounds transport path and apply fast mobile dialer/keepalive defaults
-      final outbounds = (map['outbounds'] as List<dynamic>?) ?? [];
-      for (final ob in outbounds) {
-        if (ob is Map) {
-          final obType = ob['type']?.toString() ?? '';
-          if (_dialerTunedOutboundTypes.contains(obType)) {
-            ob['tcp_keep_alive'] ??= '30s';
-            ob['tcp_keep_alive_interval'] ??= '15s';
-            ob['connect_timeout'] ??= '10s';
-          }
-          if (ob['transport'] is Map) {
-            final t = ob['transport'] as Map;
-            if (t['type'] == 'httpupgrade' && t['path'] == '/xhttp') {
-              t['path'] = '/xhttp-up';
-            }
-            if (obType == 'vless' && t['type'] == 'httpupgrade') {
-              ob['multiplex'] ??= {
-                'enabled': true,
-                'protocol': 'h2mux',
-                'max_connections': 4,
-                'min_streams': 4,
-                'padding': false,
-              };
-            }
-            if (t['type'] == 'http') {
-              t['idle_timeout'] ??= '15s';
-              t['ping_timeout'] ??= '15s';
-            }
-          }
-        }
-      }
-
       // Smart Mode: Direct routing for Russian domains, services, banks, games, and RU Android apps
       if (routingMode == AppConstants.routeModeSmart) {
         if (Platform.isAndroid) {
@@ -668,6 +679,21 @@ class VpnService {
           });
         }
       }
+
+      // Reject proxied QUIC (UDP 443) so browsers immediately use fast HTTP/2 over TCP+BBR+h2mux
+      final hasQuicRejectRule = rules.any((r) =>
+          r is Map &&
+          r['network'] == 'udp' &&
+          (r['port'] == 443 || (r['port'] is List && (r['port'] as List).contains(443))) &&
+          r['action'] == 'reject');
+      if (!hasQuicRejectRule) {
+        rules.add({
+          "network": "udp",
+          "port": 443,
+          "action": "reject"
+        });
+      }
+
       route['rules'] = rules;
       map['route'] = route;
 

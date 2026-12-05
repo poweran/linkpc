@@ -113,6 +113,38 @@ void main() {
       expect(mux['max_connections'], 4);
       expect(mux['min_streams'], 4);
       expect(mux['padding'], false);
+
+      final routeRules = (prepared['route']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        routeRules.any((r) => r['network'] == 'udp' && r['port'] == 443 && r['action'] == 'reject'),
+        isTrue,
+      );
+    });
+
+    test('keeps UDP dns-remote when routed through h2mux outbound', () {
+      final raw = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'udp', 'server': '1.1.1.1', 'detour': 'proxy'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'type': 'vless',
+            'transport': {'type': 'httpupgrade', 'path': '/xhttp-up'},
+          },
+        ],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeSmart),
+      ) as Map<String, dynamic>;
+
+      final remote = (prepared['dns']['servers'] as List).first as Map<String, dynamic>;
+      expect(remote['type'], 'udp');
     });
 
     test('attaches domain_resolver to hostname DoH dns-remote and upgrades public UDP remote DNS to TCP', () {
