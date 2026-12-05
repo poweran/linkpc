@@ -24,6 +24,12 @@ class InstallResultReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            VpnEvents.log("Update", "Приложение успешно обновлено до новой версии")
+            reopenOrNotifyApp(context)
+            return
+        }
+
         val status = intent.getIntExtra(
             PackageInstaller.EXTRA_STATUS,
             PackageInstaller.STATUS_FAILURE
