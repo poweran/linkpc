@@ -680,20 +680,6 @@ class VpnService {
         }
       }
 
-      // Reject proxied QUIC (UDP 443) so browsers immediately use fast HTTP/2 over TCP+BBR+h2mux
-      final hasQuicRejectRule = rules.any((r) =>
-          r is Map &&
-          r['network'] == 'udp' &&
-          (r['port'] == 443 || (r['port'] is List && (r['port'] as List).contains(443))) &&
-          r['action'] == 'reject');
-      if (!hasQuicRejectRule) {
-        rules.add({
-          "network": "udp",
-          "port": 443,
-          "action": "reject"
-        });
-      }
-
       route['rules'] = rules;
       map['route'] = route;
 

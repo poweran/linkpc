@@ -117,7 +117,7 @@ void main() {
       final routeRules = (prepared['route']['rules'] as List).cast<Map<String, dynamic>>();
       expect(
         routeRules.any((r) => r['network'] == 'udp' && r['port'] == 443 && r['action'] == 'reject'),
-        isTrue,
+        isFalse,
       );
     });
 
