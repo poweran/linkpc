@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../constants/app_constants.dart';
 import '../models/log_entry.dart';
+import '../models/vpn_state.dart';
 import 'storage_service.dart';
 import 'vpn_service.dart';
 
@@ -877,6 +878,18 @@ class UpdateService {
         ),
       );
       return;
+    }
+
+    // Stop active VPN tunnel before PackageInstaller / Play Protect checks so killing
+    // LinkpcVpnService mid-install does not break Play Protect connectivity.
+    if (VpnService.status.isConnected || VpnService.status.isBusy) {
+      VpnService.logStructured(
+        'Остановка туннеля перед запуском установщика обновлений',
+        tag: 'Update',
+        category: LogCategory.system,
+      );
+      await VpnService.stopTunnel();
+      await Future.delayed(const Duration(milliseconds: 800));
     }
 
     final result = await _channel.invokeMethod<String>(

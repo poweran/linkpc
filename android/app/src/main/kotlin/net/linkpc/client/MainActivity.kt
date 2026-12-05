@@ -33,6 +33,7 @@ class MainActivity: FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        InstallResultReceiver.cancelUpdateNotification(this)
         VpnEvents.setAppInForeground(true)
         when {
             LinkpcVpnService.isRunning -> {
