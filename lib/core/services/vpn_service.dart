@@ -375,7 +375,12 @@ class VpnService {
       r'(?i).*(Яндекс Музыка|Yandex[ _-]?Music|YandexMusic).*';
 
   /// Injects inbounds (mixed proxy 2080 + tun) and routing rules into sing-box config
-  static String prepareConfig(String rawConfig, {required String routingMode, bool enableTun = true}) {
+  static String prepareConfig(
+    String rawConfig, {
+    required String routingMode,
+    bool enableTun = true,
+    String? cacheFilePath,
+  }) {
     try {
       final map = json.decode(rawConfig) as Map<String, dynamic>;
 
@@ -657,6 +662,21 @@ class VpnService {
       route['rules'] = rules;
       map['route'] = route;
 
+      // Persist sing-box route/DNS resolution cache (rdrc) across tunnel restarts
+      final experimental = (map['experimental'] as Map<String, dynamic>?) ?? {};
+      final cacheFile = experimental['cache_file'] is Map
+          ? Map<String, dynamic>.from(experimental['cache_file'] as Map)
+          : <String, dynamic>{};
+      cacheFile['enabled'] = true;
+      cacheFile['store_rdrc'] = true;
+      if (cacheFilePath != null && cacheFilePath.isNotEmpty) {
+        cacheFile['path'] = cacheFilePath;
+      } else {
+        cacheFile['path'] ??= 'cache.db';
+      }
+      experimental['cache_file'] = cacheFile;
+      map['experimental'] = experimental;
+
       return const JsonEncoder.withIndent('  ').convert(map);
     } catch (e) {
       return rawConfig;
@@ -767,6 +787,22 @@ class VpnService {
     return null;
   }
 
+  /// Resolve persistent cache.db path for Desktop sing-box process
+  static Future<String?> _resolveDesktopCacheFilePath() async {
+    if (!(Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
+      return null;
+    }
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      if (!supportDir.existsSync()) {
+        await supportDir.create(recursive: true);
+      }
+      return '${supportDir.path}${Platform.pathSeparator}cache.db';
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Start VPN Tunnel
   static Future<void> startTunnel(String rawConfig, {required String routingMode}) async {
     if (_currentStatus.isBusy || _currentStatus.isConnected) return;
@@ -781,7 +817,13 @@ class VpnService {
       fields: {'routingMode': routingMode, 'tun': isTun},
     );
 
-    final processedConfig = prepareConfig(rawConfig, routingMode: routingMode, enableTun: isTun);
+    final cacheFilePath = await _resolveDesktopCacheFilePath();
+    final processedConfig = prepareConfig(
+      rawConfig,
+      routingMode: routingMode,
+      enableTun: isTun,
+      cacheFilePath: cacheFilePath,
+    );
 
     // Desktop handling: Windows, macOS, Linux
     if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
@@ -939,7 +981,13 @@ class VpnService {
           category: LogCategory.network,
         );
         // Fallback to proxy mode
-        final proxyConfig = prepareConfig(rawConfig, routingMode: routingMode, enableTun: false);
+        final cacheFilePath = await _resolveDesktopCacheFilePath();
+        final proxyConfig = prepareConfig(
+          rawConfig,
+          routingMode: routingMode,
+          enableTun: false,
+          cacheFilePath: cacheFilePath,
+        );
         final tempDir = await getTemporaryDirectory();
         final configFile = File('${tempDir.path}${Platform.pathSeparator}linkpc_config.json');
         await configFile.writeAsString(proxyConfig);

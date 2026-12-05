@@ -60,6 +60,32 @@ void main() {
         routeRules.any((r) => r['action'] == 'hijack-dns' && r['port'] == 53 && r['protocol'] == null),
         isFalse,
       );
+
+      final cacheFile = (prepared['experimental'] as Map<String, dynamic>)['cache_file'] as Map<String, dynamic>;
+      expect(cacheFile['enabled'], true);
+      expect(cacheFile['store_rdrc'], true);
+      expect(cacheFile['path'], 'cache.db');
+    });
+
+    test('uses custom cacheFilePath when provided', () {
+      final raw = jsonEncode({
+        'dns': {'servers': [], 'rules': []},
+        'outbounds': [],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(
+          raw,
+          routingMode: AppConstants.routeModeAll,
+          cacheFilePath: '/tmp/linkpc/cache.db',
+        ),
+      ) as Map<String, dynamic>;
+
+      final cacheFile = (prepared['experimental'] as Map<String, dynamic>)['cache_file'] as Map<String, dynamic>;
+      expect(cacheFile['enabled'], true);
+      expect(cacheFile['store_rdrc'], true);
+      expect(cacheFile['path'], '/tmp/linkpc/cache.db');
     });
 
     test('attaches domain_resolver to hostname DoH dns-remote and upgrades public UDP remote DNS to TCP', () {
