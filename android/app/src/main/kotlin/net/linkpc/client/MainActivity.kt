@@ -22,6 +22,7 @@ class MainActivity: FlutterActivity() {
     private val EVENT_CHANNEL = "net.linkpc.client/events"
     private val UPDATE_CHANNEL = "net.linkpc.client/update"
     private val VPN_REQUEST_CODE = 2052
+    private val NOTIF_REQUEST_CODE = 2054
     private var pendingConfig: String? = null
     private var pendingRoutingMode: String? = null
     private var pendingResult: MethodChannel.Result? = null
@@ -31,6 +32,7 @@ class MainActivity: FlutterActivity() {
         val logFile = java.io.File(getExternalFilesDir(null) ?: filesDir, "linkpc.log")
         VpnEvents.initLogFile(logFile)
         handlePackageInstallIntent(intent)
+        requestNotificationPermissionIfNeeded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -344,6 +346,23 @@ class MainActivity: FlutterActivity() {
                     "Ошибка установки APK (status=$status): ${message ?: "неизвестная ошибка"}",
                     level = "error"
                 )
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                val prefs = getSharedPreferences("linkpc_native_prefs", MODE_PRIVATE)
+                if (!prefs.getBoolean("asked_notif_perm", false)) {
+                    prefs.edit().putBoolean("asked_notif_perm", true).apply()
+                    requestPermissions(
+                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                        NOTIF_REQUEST_CODE
+                    )
+                }
             }
         }
     }
