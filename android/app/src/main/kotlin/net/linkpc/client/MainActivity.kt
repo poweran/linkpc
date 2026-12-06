@@ -4,11 +4,13 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -25,6 +27,7 @@ class MainActivity: FlutterActivity() {
     private var pendingConfig: String? = null
     private var pendingRoutingMode: String? = null
     private var pendingResult: MethodChannel.Result? = null
+    private var updateMethodChannel: MethodChannel? = null
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,6 +51,12 @@ class MainActivity: FlutterActivity() {
                 VpnEvents.sendStatus("disconnected", emitLog = false, isSync = true)
             }
         }
+    }
+
+    override fun onDestroy() {
+        InstallResultReceiver.setResultListener(null)
+        updateMethodChannel = null
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -123,7 +132,19 @@ class MainActivity: FlutterActivity() {
             }
         }
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL).setMethodCallHandler { call, result ->
+        val updateChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
+        updateMethodChannel = updateChannel
+        InstallResultReceiver.setResultListener { status, message ->
+            runOnUiThread {
+                try {
+                    updateMethodChannel?.invokeMethod(
+                        "onInstallResult",
+                        mapOf("status" to status, "message" to message)
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+        updateChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getUpdateDir" -> {
                     val dir = File(filesDir, "updates").apply { mkdirs() }
@@ -191,6 +212,50 @@ class MainActivity: FlutterActivity() {
             var session: PackageInstaller.Session? = null
             var sessionId = -1
             try {
+                val installedCode = try {
+                    val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        packageManager.getPackageInfo(packageName, 0)
+                    }
+                    PackageInfoCompat.getLongVersionCode(pkgInfo)
+                } catch (_: Exception) { -1L }
+
+                val archiveCode = try {
+                    val archInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        packageManager.getPackageArchiveInfo(
+                            file.absolutePath,
+                            PackageManager.PackageInfoFlags.of(0)
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                    }
+                    if (archInfo != null) PackageInfoCompat.getLongVersionCode(archInfo) else -1L
+                } catch (_: Exception) { -1L }
+
+                VpnEvents.log(
+                    "Update",
+                    "Проверка APK перед установкой",
+                    fields = mapOf(
+                        "installedCode" to installedCode,
+                        "archiveCode" to archiveCode,
+                        "bytes" to file.length(),
+                        "path" to file.absolutePath
+                    )
+                )
+
+                if (installedCode > 0 && archiveCode > 0 && archiveCode <= installedCode) {
+                    try { file.delete() } catch (_: Exception) {}
+                    runOnUiThread {
+                        result.success(
+                            "DOWNGRADE: Установлена сборка ($installedCode), в файле ($archiveCode)"
+                        )
+                    }
+                    return@Thread
+                }
+
                 val packageInstaller = packageManager.packageInstaller
                 for (existing in packageInstaller.mySessions) {
                     try {

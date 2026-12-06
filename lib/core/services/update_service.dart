@@ -149,6 +149,10 @@ class UpdateService {
     if (_initialized) return;
     _initialized = true;
 
+    if (Platform.isAndroid) {
+      _channel.setMethodCallHandler(_handleNativeUpdateCall);
+    }
+
     _cleanupOldTempUpdates();
 
     _startupTimer?.cancel();
@@ -164,6 +168,57 @@ class UpdateService {
         checkForUpdates();
       }
     });
+  }
+
+  static Future<dynamic> _handleNativeUpdateCall(MethodCall call) async {
+    if (call.method != 'onInstallResult') return null;
+    final args = call.arguments as Map?;
+    if (args == null) return null;
+
+    final status = (args['status'] as num?)?.toInt() ?? 1;
+    final message = args['message']?.toString();
+
+    if (status == 0) {
+      return null;
+    }
+
+    if (status == 3) {
+      // PackageInstaller.STATUS_FAILURE_ABORTED
+      _emit(
+        _state.copyWith(
+          status: UpdateStatus.readyToInstall,
+          message: 'Установка отменена. Нажмите УСТАНОВИТЬ для повтора',
+          clearError: true,
+        ),
+      );
+      return null;
+    }
+
+    final shouldPurge = message != null &&
+        (message.contains('DOWNGRADE') ||
+            message.contains('INVALID') ||
+            message.contains('CONFLICT'));
+    if (shouldPurge) {
+      final path = _state.downloadedFilePath;
+      if (path != null) {
+        try {
+          final f = File(path);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+    }
+
+    _emit(
+      _state.copyWith(
+        status: UpdateStatus.error,
+        clearDownloadedFile: shouldPurge,
+        errorMessage: message != null && message.isNotEmpty
+            ? 'Ошибка установки ($status): $message'
+            : 'Не удалось установить обновление (код $status)',
+        message: 'Ошибка установки обновления',
+      ),
+    );
+    return null;
   }
 
   /// Called when application returns to foreground.
@@ -907,6 +962,22 @@ class UpdateService {
       return;
     }
 
+    if (result != null && result.startsWith('DOWNGRADE:')) {
+      try {
+        final f = File(apkPath);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+      _emit(
+        _state.copyWith(
+          status: UpdateStatus.error,
+          clearDownloadedFile: true,
+          errorMessage: result.replaceFirst('DOWNGRADE:', '').trim(),
+          message: 'Версия APK устарела или повреждена — нажмите для повтора',
+        ),
+      );
+      return;
+    }
+
     VpnService.logStructured(
       'Запущен системный установщик Android APK',
       tag: 'Update',
@@ -1198,17 +1269,18 @@ rm -rf $qTemp
   }
 
   static Future<Directory> _resolveUpdateDirectory(String version) async {
+    final safeVer = normalizeVersion(version);
     if (Platform.isAndroid) {
       final nativeDir = await _channel.invokeMethod<String>('getUpdateDir');
       if (nativeDir != null && nativeDir.isNotEmpty) {
-        final dir = Directory(nativeDir);
+        final dir = Directory('$nativeDir/$safeVer');
         if (!await dir.exists()) {
           await dir.create(recursive: true);
         }
         return dir;
       }
       final support = await getApplicationSupportDirectory();
-      final dir = Directory('${support.path}/updates');
+      final dir = Directory('${support.path}/updates/$safeVer');
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
@@ -1217,7 +1289,7 @@ rm -rf $qTemp
 
     final temp = await getTemporaryDirectory();
     final dir = Directory(
-      '${temp.path}${Platform.pathSeparator}linkpc_update_$version',
+      '${temp.path}${Platform.pathSeparator}linkpc_update_$safeVer',
     );
     if (!await dir.exists()) {
       await dir.create(recursive: true);
@@ -1233,11 +1305,13 @@ rm -rf $qTemp
           final dir = Directory(nativeDir);
           if (await dir.exists()) {
             await for (final entity in dir.list()) {
-              if (entity is File && entity.path.endsWith('.apk')) {
-                // Keep only if it doesn't match current version, or clean files older than 1 day
-                final stat = await entity.stat();
-                if (DateTime.now().difference(stat.modified).inHours >= 12) {
-                  await entity.delete().catchError((_) => entity);
+              if (entity is File) {
+                // Remove any legacy root-level APK/part files without version subfolder
+                await entity.delete().catchError((_) => entity);
+              } else if (entity is Directory) {
+                final folderVer = entity.path.split(Platform.pathSeparator).last;
+                if (!isNewerVersion(folderVer, AppConstants.appVersion)) {
+                  await entity.delete(recursive: true).catchError((_) => entity);
                 }
               }
             }

@@ -15,6 +15,13 @@ class InstallResultReceiver : BroadcastReceiver() {
         const val UPDATE_CHANNEL_ID = "linkpc_updates"
         const val UPDATE_NOTIFICATION_ID = 2053
 
+        @Volatile
+        private var resultListener: ((Int, String?) -> Unit)? = null
+
+        fun setResultListener(listener: ((Int, String?) -> Unit)?) {
+            resultListener = listener
+        }
+
         fun cancelUpdateNotification(context: Context) {
             try {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -59,10 +66,12 @@ class InstallResultReceiver : BroadcastReceiver() {
             }
             PackageInstaller.STATUS_SUCCESS -> {
                 VpnEvents.log("Update", "Приложение успешно обновлено")
+                resultListener?.invoke(status, message)
                 reopenOrNotifyApp(context)
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
                 VpnEvents.log("Update", "Установка обновления отменена", level = "warn")
+                resultListener?.invoke(status, message)
             }
             else -> {
                 VpnEvents.log(
@@ -70,6 +79,7 @@ class InstallResultReceiver : BroadcastReceiver() {
                     "Ошибка установки APK (status=$status): ${message ?: "неизвестная ошибка"}",
                     level = "error"
                 )
+                resultListener?.invoke(status, message)
             }
         }
     }
