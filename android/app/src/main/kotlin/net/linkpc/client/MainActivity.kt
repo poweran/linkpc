@@ -23,12 +23,10 @@ class MainActivity: FlutterActivity() {
     private val EVENT_CHANNEL = "net.linkpc.client/events"
     private val UPDATE_CHANNEL = "net.linkpc.client/update"
     private val VPN_REQUEST_CODE = 2052
-    private val NOTIF_REQUEST_CODE = 2054
     private var pendingConfig: String? = null
     private var pendingRoutingMode: String? = null
     private var pendingResult: MethodChannel.Result? = null
     private var updateMethodChannel: MethodChannel? = null
-    private var notifPromptCheckedThisSession = false
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,21 +34,8 @@ class MainActivity: FlutterActivity() {
         VpnEvents.initLogFile(logFile)
     }
 
-    override fun onPostResume() {
-        super.onPostResume()
-        if (!notifPromptCheckedThisSession) {
-            notifPromptCheckedThisSession = true
-            window?.decorView?.postDelayed({
-                if (!isFinishing && !isDestroyed) {
-                    requestNotificationPermissionIfNeeded()
-                }
-            }, 450L)
-        }
-    }
-
     override fun onResume() {
         super.onResume()
-        InstallResultReceiver.cancelUpdateNotification(this)
         VpnEvents.setAppInForeground(true)
         when {
             LinkpcVpnService.isRunning -> {
@@ -178,32 +163,6 @@ class MainActivity: FlutterActivity() {
                         }
                         startActivity(intent)
                     }
-                    result.success(true)
-                }
-                "canPostNotifications" -> {
-                    val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-                            PackageManager.PERMISSION_GRANTED
-                    } else {
-                        true
-                    }
-                    result.success(granted)
-                }
-                "openNotificationSettings" -> {
-                    try {
-                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        } else {
-                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.parse("package:$packageName")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        }
-                        startActivity(intent)
-                    } catch (_: Exception) {}
                     result.success(true)
                 }
                 "installApk" -> {
@@ -374,40 +333,6 @@ class MainActivity: FlutterActivity() {
             result.success("STARTED")
         } catch (e: Exception) {
             result.error("INSTALL_ERROR", e.message, null)
-        }
-    }
-
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                val prefs = getSharedPreferences("linkpc_native_prefs", MODE_PRIVATE)
-                if (!prefs.getBoolean("asked_notif_perm_v2", false)) {
-                    requestPermissions(
-                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
-                        NOTIF_REQUEST_CODE
-                    )
-                }
-            }
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == NOTIF_REQUEST_CODE && grantResults.isNotEmpty()) {
-            val prefs = getSharedPreferences("linkpc_native_prefs", MODE_PRIVATE)
-            prefs.edit().putBoolean("asked_notif_perm_v2", true).apply()
-            val granted = grantResults[0] == PackageManager.PERMISSION_GRANTED
-            VpnEvents.log(
-                "System",
-                if (granted) "Разрешение на уведомления получено" else "Разрешение на уведомления отклонено",
-                level = if (granted) "info" else "warn"
-            )
         }
     }
 
