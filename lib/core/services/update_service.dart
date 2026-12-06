@@ -133,6 +133,8 @@ class UpdateService {
   static bool _isChecking = false;
   static bool _isDownloading = false;
   static bool _isInstalling = false;
+  static bool _restoreTunnelAfterInstallCancel = false;
+  static bool _awaitingFallbackInstallResume = false;
 
   static UpdateState get state => _state;
   static Stream<UpdateState> get stateStream => _stateController.stream;
@@ -179,6 +181,8 @@ class UpdateService {
     final message = args['message']?.toString();
 
     if (status == 0) {
+      _restoreTunnelAfterInstallCancel = false;
+      _awaitingFallbackInstallResume = false;
       return null;
     }
 
@@ -191,6 +195,7 @@ class UpdateService {
           clearError: true,
         ),
       );
+      await _restoreTunnelIfNeeded('установка отменена');
       return null;
     }
 
@@ -218,11 +223,17 @@ class UpdateService {
         message: 'Ошибка установки обновления',
       ),
     );
+    await _restoreTunnelIfNeeded('ошибка установки (код $status)');
     return null;
   }
 
   /// Called when application returns to foreground.
   static Future<void> onAppResumed() async {
+    if (Platform.isAndroid && _awaitingFallbackInstallResume) {
+      _awaitingFallbackInstallResume = false;
+      await _restoreTunnelIfNeeded('возврат из установщика');
+    }
+
     if (Platform.isAndroid &&
         _state.status == UpdateStatus.permissionRequired &&
         _state.downloadedFilePath != null) {
@@ -881,6 +892,8 @@ class UpdateService {
           message: 'Не удалось установить обновление',
         ),
       );
+      _awaitingFallbackInstallResume = false;
+      await _restoreTunnelIfNeeded('ошибка запуска установщика');
     } finally {
       _isInstalling = false;
     }
@@ -920,6 +933,25 @@ class UpdateService {
     }
   }
 
+  static Future<void> _restoreTunnelIfNeeded(String reason) async {
+    if (!_restoreTunnelAfterInstallCancel) return;
+    _restoreTunnelAfterInstallCancel = false;
+
+    if (VpnService.status.isConnected || VpnService.status.isBusy) return;
+
+    final cachedConfig = StorageService.getCachedConfig();
+    if (cachedConfig == null || cachedConfig.trim().isEmpty) return;
+
+    final routingMode = StorageService.getRoutingMode();
+    VpnService.logStructured(
+      'Восстановление туннеля в исходное состояние ($reason)',
+      tag: 'Update',
+      category: LogCategory.system,
+      fields: {'routingMode': routingMode},
+    );
+    await VpnService.startTunnel(cachedConfig, routingMode: routingMode);
+  }
+
   static Future<void> _installAndroidApk(
     String apkPath,
     AppReleaseInfo release,
@@ -935,9 +967,15 @@ class UpdateService {
       return;
     }
 
+    // Remember whether VPN was active before installer stop so we can restore it on cancel/error.
+    final shouldStopTunnel =
+        VpnService.status.isConnected || VpnService.status.isBusy;
+    _restoreTunnelAfterInstallCancel = shouldStopTunnel;
+    _awaitingFallbackInstallResume = false;
+
     // Stop active VPN tunnel before PackageInstaller / Play Protect checks so killing
     // LinkpcVpnService mid-install does not break Play Protect connectivity.
-    if (VpnService.status.isConnected || VpnService.status.isBusy) {
+    if (shouldStopTunnel) {
       VpnService.logStructured(
         'Остановка туннеля перед запуском установщика обновлений',
         tag: 'Update',
@@ -959,6 +997,7 @@ class UpdateService {
           message: 'Разрешите установку из этого источника для обновления',
         ),
       );
+      await _restoreTunnelIfNeeded('требуется разрешение на установку');
       return;
     }
 
@@ -975,7 +1014,12 @@ class UpdateService {
           message: 'Версия APK устарела или повреждена — нажмите для повтора',
         ),
       );
+      await _restoreTunnelIfNeeded('несовместимая версия APK');
       return;
+    }
+
+    if (result == 'STARTED_FALLBACK') {
+      _awaitingFallbackInstallResume = true;
     }
 
     VpnService.logStructured(

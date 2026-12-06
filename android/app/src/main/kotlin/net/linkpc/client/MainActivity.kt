@@ -303,7 +303,7 @@ class MainActivity: FlutterActivity() {
                 session = null
 
                 runOnUiThread {
-                    result.success("STARTED")
+                    result.success("STARTED_SESSION")
                 }
             } catch (e: Exception) {
                 try {
@@ -330,7 +330,7 @@ class MainActivity: FlutterActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
-            result.success("STARTED")
+            result.success("STARTED_FALLBACK")
         } catch (e: Exception) {
             result.error("INSTALL_ERROR", e.message, null)
         }
