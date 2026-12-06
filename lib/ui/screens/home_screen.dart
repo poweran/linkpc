@@ -524,128 +524,135 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   Widget build(BuildContext context) {
     final isConnected = _status.isConnected;
+    final isHomeActive = _isWindowActive && _isRouteActive;
+    final statusColor = isConnected
+        ? AppColors.neonEmerald
+        : (_status.isBusy
+            ? AppColors.cyberCyan
+            : (_status.isError ? AppColors.error : AppColors.textMuted));
 
     return Scaffold(
       backgroundColor: AppColors.background,
-      body: MultidimensionalSpace(
-        status: _status,
-        trafficBytesPerSec: isConnected ? (_traffic.downloadSpeedBytesPerSec + _traffic.uploadSpeedBytesPerSec) : 0,
-        pingMs: _pingMs,
-        child: SafeArea(
-          child: Column(
-            children: [
-              // Header Bar
-              _buildHeader(context),
+      body: TickerMode(
+        enabled: isHomeActive,
+        child: MultidimensionalSpace(
+          status: _status,
+          trafficBytesPerSec: isConnected ? (_traffic.downloadSpeedBytesPerSec + _traffic.uploadSpeedBytesPerSec) : 0,
+          pingMs: _pingMs,
+          child: SafeArea(
+            child: Column(
+              children: [
+                // Header Bar
+                _buildHeader(context),
 
-              // Real-time Telemetry Bar
-              TelemetryBar(
-                statusText: isConnected
-                    ? (_routingMode == AppConstants.routeModeSmart
-                        ? 'Умный маршрут • РФ напрямую'
-                        : 'Полный туннель • Весь трафик')
-                    : 'Шлюз готов к подключению',
-              ),
+                // Real-time Telemetry Bar
+                TelemetryBar(
+                  statusText: isConnected
+                      ? (_routingMode == AppConstants.routeModeSmart
+                          ? 'Умный маршрут • РФ напрямую'
+                          : 'Полный туннель • Весь трафик')
+                      : 'Шлюз готов к подключению',
+                ),
 
-              if (_shouldShowUpdateBanner()) _buildUpdateBanner(),
+                if (_shouldShowUpdateBanner()) _buildUpdateBanner(),
 
-              // Scrollable Main Content
-              Expanded(
-                child: NotificationListener<ScrollNotification>(
-                  onNotification: (notification) {
-                    _checkCardVisibility();
-                    return false;
-                  },
-                  child: SingleChildScrollView(
-                    controller: _scrollController,
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 16.0),
-                  child: Column(
-                    children: [
-                      const SizedBox(height: 12),
+                // Scrollable Main Content
+                Expanded(
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      _checkCardVisibility();
+                      return false;
+                    },
+                    child: SingleChildScrollView(
+                      controller: _scrollController,
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 16.0),
+                    child: Column(
+                      children: [
+                        const SizedBox(height: 8),
 
-                      // Central Glowing Power Button
-                      Center(
-                        child: ConnectPowerButton(
-                          status: _status,
-                          trafficBytesPerSec: isConnected
-                              ? (_traffic.downloadSpeedBytesPerSec + _traffic.uploadSpeedBytesPerSec)
-                              : 0,
-                          pingMs: _pingMs,
-                          onTap: _toggleVpn,
+                        // Central Glowing Power Button
+                        Center(
+                          child: ConnectPowerButton(
+                            status: _status,
+                            trafficBytesPerSec: isConnected
+                                ? (_traffic.downloadSpeedBytesPerSec + _traffic.uploadSpeedBytesPerSec)
+                                : 0,
+                            pingMs: _pingMs,
+                            onTap: _toggleVpn,
+                          ),
                         ),
-                      ),
 
-                      const SizedBox(height: 16),
+                        const SizedBox(height: 10),
 
-                      // Status Label & Routing Mode Badge
-                      Text(
-                        _status.label,
-                        style: TextStyle(
-                          color: isConnected
-                              ? AppColors.neonEmerald
-                              : (_status.isConnecting ? AppColors.cyberCyan : AppColors.textMuted),
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w900,
-                          fontFamily: 'monospace',
-                          letterSpacing: 1.2,
-                          shadows: [
-                            if (isConnected || _status.isConnecting)
-                              Shadow(
-                                color: (isConnected ? AppColors.neonEmerald : AppColors.cyberCyan).withOpacity(0.6),
-                                blurRadius: 10,
-                              ),
-                          ],
+                        // Status Label & Routing Mode Badge
+                        Text(
+                          _status.label,
+                          style: TextStyle(
+                            color: statusColor,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w900,
+                            fontFamily: 'monospace',
+                            letterSpacing: 1.2,
+                            shadows: [
+                              if (isConnected || _status.isBusy || _status.isError)
+                                Shadow(
+                                  color: statusColor.withOpacity(0.55),
+                                  blurRadius: 10,
+                                ),
+                            ],
+                          ),
                         ),
-                      ),
 
-                      const SizedBox(height: 8),
+                        const SizedBox(height: 8),
 
-                      StatusBadge(
-                        label: _routingMode == AppConstants.routeModeSmart
-                            ? 'Умная маршрутизация'
-                            : 'Полный туннель',
-                        color: isConnected ? AppColors.neonEmerald : AppColors.cyberCyan,
-                      ),
-
-                      const SizedBox(height: 24),
-
-                      // Live Traffic Card
-                      TickerMode(
-                        enabled: _isWindowActive && _isRouteActive && _isCardVisible,
-                        child: TrafficCard(
-                          key: _trafficCardKey,
-                          stats: _traffic,
-                          isConnected: isConnected,
-                          downPingMs: _downPingMs,
-                          downJitterMs: _downJitterMs,
-                          upPingMs: _upPingMs,
-                          upJitterMs: _upJitterMs,
-                          speedTestProgress: _speedTestProgress,
-                          lastSpeedTestResult: _lastSpeedTestResult,
-                          onRunSpeedTest: _runSpeedTest,
+                        StatusBadge(
+                          label: _routingMode == AppConstants.routeModeSmart
+                              ? 'Умная маршрутизация'
+                              : 'Полный туннель',
+                          color: isConnected ? AppColors.neonEmerald : AppColors.cyberCyan,
                         ),
-                      ),
 
-                      const SizedBox(height: 14),
+                        const SizedBox(height: 22),
 
-                      // Real-time Diagnostics & Console Preview Card
-                      ValueListenableBuilder<int>(
-                        valueListenable: _miniLogsVersionNotifier,
-                        builder: (context, _, __) => _buildDiagnosticsCard(),
-                      ),
+                        // Live Traffic Card
+                        TickerMode(
+                          enabled: isHomeActive && _isCardVisible,
+                          child: TrafficCard(
+                            key: _trafficCardKey,
+                            stats: _traffic,
+                            isConnected: isConnected,
+                            downPingMs: _downPingMs,
+                            downJitterMs: _downJitterMs,
+                            upPingMs: _upPingMs,
+                            upJitterMs: _upJitterMs,
+                            speedTestProgress: _speedTestProgress,
+                            lastSpeedTestResult: _lastSpeedTestResult,
+                            onRunSpeedTest: _runSpeedTest,
+                          ),
+                        ),
 
-                      const SizedBox(height: 14),
+                        const SizedBox(height: 14),
 
-                      // Subscription / Gateway Profile Card
-                      _buildSubscriptionCard(),
+                        // Real-time Diagnostics & Console Preview Card
+                        ValueListenableBuilder<int>(
+                          valueListenable: _miniLogsVersionNotifier,
+                          builder: (context, _, __) => _buildDiagnosticsCard(),
+                        ),
 
-                      const SizedBox(height: 24),
-                    ],
+                        const SizedBox(height: 14),
+
+                        // Subscription / Gateway Profile Card
+                        _buildSubscriptionCard(),
+
+                        const SizedBox(height: 24),
+                      ],
+                    ),
                   ),
                 ),
               ),
+              ],
             ),
-            ],
           ),
         ),
       ),
