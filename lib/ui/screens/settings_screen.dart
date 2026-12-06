@@ -19,12 +19,13 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObserver {
   String _routingMode = AppConstants.routeModeSmart;
   String _desktopMode = AppConstants.desktopModeTun;
   bool _adBlock = true;
   bool _autoConnect = false;
   bool _autoUpdate = true;
+  bool _notificationsGranted = true;
   bool _isApplyingTunnelSettings = false;
   UpdateState _updateState = UpdateService.state;
   StreamSubscription<UpdateState>? _updateSub;
@@ -32,12 +33,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _routingMode = StorageService.getRoutingMode();
     _desktopMode = StorageService.getDesktopMode();
     _adBlock = StorageService.getAdBlock();
     _autoConnect = StorageService.getAutoConnect();
     _autoUpdate = StorageService.getAutoUpdate();
     _updateState = UpdateService.state;
+    _refreshNotificationStatus();
     _updateSub = UpdateService.stateStream.listen((state) {
       if (mounted) {
         setState(() => _updateState = state);
@@ -45,8 +48,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
+  Future<void> _refreshNotificationStatus() async {
+    final granted = await UpdateService.canPostNotifications();
+    if (mounted) {
+      setState(() => _notificationsGranted = granted);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshNotificationStatus();
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _updateSub?.cancel();
     super.dispose();
   }
@@ -554,6 +572,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
                 const SizedBox(height: 12),
                 _buildUpdateActionButton(),
+                if (Platform.isAndroid && !_notificationsGranted) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () => UpdateService.openNotificationSettings(),
+                    icon: const Icon(Icons.notifications_active_outlined, size: 16, color: AppColors.warning),
+                    label: const Text(
+                      'РАЗРЕШИТЬ УВЕДОМЛЕНИЯ (ДЛЯ ОБНОВЛЕНИЙ)',
+                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.warning,
+                      side: const BorderSide(color: AppColors.warning),
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

@@ -911,6 +911,22 @@ class UpdateService {
     }
   }
 
+  static Future<bool> canPostNotifications() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('canPostNotifications') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<void> openNotificationSettings() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('openNotificationSettings');
+    } catch (_) {}
+  }
+
   static Future<void> openReleasePage() async {
     final url = _state.availableRelease?.htmlUrl ??
         AppConstants.githubLatestReleaseUrl;
