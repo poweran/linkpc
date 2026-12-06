@@ -50,6 +50,7 @@ class _HomeScreenState extends State<HomeScreen>
   SpeedTestProgress? _speedTestProgress;
   SpeedTestResult? _lastSpeedTestResult;
   bool _isLoading = true;
+  bool _isProfileRefreshing = false;
   String _routingMode = AppConstants.routeModeSmart;
 
   static const int _maxMiniLogs = 100;
@@ -347,19 +348,57 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _loadProfile(String token) async {
-    setState(() => _isLoading = true);
+  Future<void> _loadProfile(String token, {bool manual = false}) async {
+    if (_isProfileRefreshing) return;
+    setState(() {
+      _isLoading = true;
+      _isProfileRefreshing = true;
+    });
     try {
       final prof = await ApiService.fetchProfile(token);
       if (mounted) {
         setState(() {
           _profile = prof;
           _isLoading = false;
+          _isProfileRefreshing = false;
         });
       }
+      if (manual) {
+        VpnService.logStructured(
+          'Конфигурация подписки обновлена вручную',
+          tag: 'API',
+          category: LogCategory.telemetry,
+        );
+        var restarted = false;
+        if (_status.isConnected && prof.rawSingboxConfig.isNotEmpty) {
+          await VpnService.stopTunnel();
+          await Future.delayed(const Duration(milliseconds: 500));
+          await VpnService.startTunnel(prof.rawSingboxConfig, routingMode: _routingMode);
+          restarted = true;
+        }
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                restarted
+                    ? 'Конфигурация обновлена, туннель перезапущен'
+                    : 'Конфигурация успешно обновлена',
+              ),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+        }
+      }
     } catch (e) {
+      VpnService.logStructured(
+        'Ошибка обновления профиля',
+        level: LogLevel.error,
+        tag: 'API',
+        category: LogCategory.telemetry,
+        fields: {'error': e.toString()},
+      );
       final cached = StorageService.getCachedConfig();
-      if (cached != null) {
+      if (cached != null && _profile.rawSingboxConfig.isEmpty) {
         if (mounted) {
           setState(() {
             _profile = UserProfile(
@@ -369,18 +408,22 @@ class _HomeScreenState extends State<HomeScreen>
               rawSingboxConfig: cached,
             );
             _isLoading = false;
+            _isProfileRefreshing = false;
           });
         }
-      } else {
-        if (mounted) {
-          setState(() => _isLoading = false);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Ошибка обновления профиля: $e'),
-              backgroundColor: AppColors.error,
-            ),
-          );
-        }
+      } else if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isProfileRefreshing = false;
+        });
+      }
+      if (mounted && (manual || cached == null)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Ошибка обновления профиля: $e'),
+            backgroundColor: AppColors.error,
+          ),
+        );
       }
     }
   }
@@ -1591,15 +1634,44 @@ class _HomeScreenState extends State<HomeScreen>
                 ],
               ),
               InkWell(
-                onTap: hasToken ? () => _loadProfile(token) : _openImportModal,
-                child: Text(
-                  hasToken ? 'ОБНОВИТЬ' : 'ДОБАВИТЬ',
-                  style: const TextStyle(
-                    color: AppColors.cyberCyan,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    fontFamily: 'monospace',
-                  ),
+                onTap: _isProfileRefreshing
+                    ? null
+                    : (hasToken ? () => _loadProfile(token, manual: true) : _openImportModal),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  child: _isProfileRefreshing
+                      ? const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 11,
+                              height: 11,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.8,
+                                color: AppColors.cyberCyan,
+                              ),
+                            ),
+                            SizedBox(width: 6),
+                            Text(
+                              'ОБНОВЛЕНИЕ...',
+                              style: TextStyle(
+                                color: AppColors.cyberCyan,
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ],
+                        )
+                      : Text(
+                          hasToken ? 'ОБНОВИТЬ' : 'ДОБАВИТЬ',
+                          style: const TextStyle(
+                            color: AppColors.cyberCyan,
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
                 ),
               ),
             ],
