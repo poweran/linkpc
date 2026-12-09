@@ -112,28 +112,105 @@ class SpeedTestService {
     ));
   }
 
+  static const String _userAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  static HttpClient _createHttpClient() {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..userAgent = _userAgent
+      ..badCertificateCallback =
+          ((X509Certificate cert, String host, int port) => true);
+
+    // Маршрутизация через локальный mixed proxy sing-box на 127.0.0.1:2080 при активном туннеле
+    if (VpnService.status.isConnected) {
+      client.findProxy = (uri) => 'PROXY 127.0.0.1:2080; DIRECT';
+    }
+    return client;
+  }
+
+  static void _applyCommonHeaders(
+    HttpClientRequest req, {
+    bool isBinaryUpload = false,
+  }) {
+    req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+    req.headers.set(HttpHeaders.acceptHeader, '*/*');
+    req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store');
+    if (isBinaryUpload) {
+      req.headers
+          .set(HttpHeaders.contentTypeHeader, 'application/octet-stream');
+    }
+  }
+
+  static void _closeClient(HttpClient? client) {
+    if (client == null) return;
+    try {
+      client.close(force: true);
+    } catch (_) {}
+    if (_activeClient == client) {
+      _activeClient = null;
+    }
+  }
+
+  /// Вычисляет доминирующую установившуюся скорость по интервальным замерам:
+  /// отбрасывает начальный разгон (TCP slow-start / прогрев буферов),
+  /// а также крайние выбросы (кратковременные провалы и локальные всплески буфера).
+  static double _computeDominantSpeedMbps(
+    List<double> samples, {
+    required int totalBytes,
+    required double activeSec,
+    double warmUpFraction = 0.20,
+  }) {
+    final valid = samples.where((v) => v.isFinite && v > 0.0).toList();
+    if (valid.isEmpty) {
+      return activeSec > 0.05
+          ? (totalBytes * 8.0 / (1000 * 1000)) / activeSec
+          : 0.0;
+    }
+    if (valid.length == 1) {
+      return valid.first;
+    }
+    if (valid.length <= 3) {
+      valid.sort();
+      final tail = valid.sublist(1);
+      return tail.reduce((a, b) => a + b) / tail.length;
+    }
+
+    final warmUpCount =
+        (valid.length * warmUpFraction).floor().clamp(1, valid.length - 3);
+    final steady = valid.sublist(warmUpCount)..sort();
+
+    if (steady.length >= 5) {
+      final lowTrim = (steady.length * 0.20).floor();
+      final highTrim = (steady.length * 0.10).floor();
+      final end = max(lowTrim + 1, steady.length - highTrim);
+      final core = steady.sublist(lowTrim, end);
+      return core.reduce((a, b) => a + b) / core.length;
+    }
+
+    final core = steady.sublist(1);
+    return core.reduce((a, b) => a + b) / core.length;
+  }
+
+  static Uint8List _buildUploadBuffer(int size) {
+    final buffer = Uint8List(size);
+    for (int i = 0; i < size; i++) {
+      buffer[i] = (i * 31 + 17) & 0xFF;
+    }
+    return buffer;
+  }
+
   /// Выполняет двухсторонний замер скорости через зашифрованный туннель:
   /// 1. Калибровка RTT и Jitter для входящего и исходящего каналов.
-  /// 2. Замер скорости скачивания (входящий трафик).
-  /// 3. Замер скорости загрузки (исходящий трафик).
+  /// 2. Замер установившейся скорости скачивания (входящий трафик).
+  /// 3. Замер установившейся скорости загрузки (исходящий трафик).
   static Future<SpeedTestResult?> runTest({
     required Function(SpeedTestProgress) onProgress,
   }) async {
     _isCancelled = false;
     final sessionId = ++_activeSessionId;
 
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 8)
-      ..userAgent =
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-      ..badCertificateCallback = ((X509Certificate cert, String host, int port) => true);
-
-    // Маршрутизация через локальный mixed proxy sing-box на 127.0.0.1:2080 при активном туннеле
-    if (VpnService.status.isConnected) {
-      client.findProxy = (uri) => 'PROXY 127.0.0.1:2080; DIRECT';
-    }
-
-    _activeClient = client;
+    HttpClient? phaseClient;
 
     try {
       if (_isCancelled || _activeSessionId != sessionId) {
@@ -177,87 +254,167 @@ class SpeedTestService {
       int finalDownLatency = downLatency;
       int finalUpLatency = upLatency;
 
-      final downloadUrls = [
-        'https://speed.cloudflare.com/__down?bytes=5242880',
-        'https://speed.cloudflare.com/__down?bytes=10485760',
-        'https://vless.linkpc.net/downloads/sing-box',
+      const downloadDurationMs = 6500;
+      const sampleIntervalMs = 300;
+      const reportIntervalMs = 200;
+
+      final downloadPlans = <({String url, int streams})>[
+        (url: 'https://speed.cloudflare.com/__down?bytes=52428800', streams: 2),
+        (url: 'https://speed.cloudflare.com/__down?bytes=26214400', streams: 1),
+        (url: 'https://vless.linkpc.net/downloads/sing-box', streams: 1),
       ];
 
-      for (final testUrl in downloadUrls) {
+      for (final plan in downloadPlans) {
         if (_isCancelled || _activeSessionId != sessionId) break;
-        final sw = Stopwatch()..start();
-        int receivedBytes = 0;
-        const targetBytes = 5242880; // 5 MB эталон speed.cloudflare.com
+
+        phaseClient = _createHttpClient();
+        _activeClient = phaseClient;
+
+        final measureSw = Stopwatch();
+        bool firstByteSeen = false;
+        int totalReceivedBytes = 0;
+        int lastSampleBytes = 0;
+        int lastSampleMs = 0;
         int lastReportMs = 0;
+        final samples = <double>[];
+        final recentWindows = <({int bytes, int ms})>[];
 
         try {
-          final req = await client.getUrl(Uri.parse(testUrl)).timeout(const Duration(seconds: 8));
-          if (_isCancelled || _activeSessionId != sessionId) break;
-          req.headers.set(HttpHeaders.userAgentHeader,
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
-          req.headers.set(HttpHeaders.acceptHeader, '*/*');
-          req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store');
-          final res = await req.close().timeout(const Duration(seconds: 8));
-          if (_isCancelled || _activeSessionId != sessionId) break;
+          Future<void> runStream() async {
+            final handshakeSw = Stopwatch()..start();
+            final req = await phaseClient!
+                .getUrl(Uri.parse(plan.url))
+                .timeout(const Duration(seconds: 8));
+            if (_isCancelled || _activeSessionId != sessionId) return;
+            _applyCommonHeaders(req);
+            final res = await req.close().timeout(const Duration(seconds: 8));
+            if (_isCancelled || _activeSessionId != sessionId) return;
 
-          if (res.statusCode != 200 && res.statusCode != 206) {
-            throw HttpException('Статус сервера: ${res.statusCode}');
-          }
-
-          final responseLatency = sw.elapsedMilliseconds;
-          finalDownLatency = downLatency > 0 ? downLatency : responseLatency;
-          finalUpLatency = upLatency > 0 ? upLatency : finalDownLatency;
-          sw.reset();
-          sw.start();
-
-          await for (final chunk in res) {
-            if (_isCancelled || _activeSessionId != sessionId) break;
-            receivedBytes += chunk.length;
-            final elapsedMs = sw.elapsedMilliseconds;
-            if (elapsedMs - lastReportMs > 150 && elapsedMs > 50) {
-              lastReportMs = elapsedMs;
-              final elapsedSec = elapsedMs / 1000.0;
-              final currentMbps = (receivedBytes * 8.0 / (1000 * 1000)) / elapsedSec;
-              final timeProg = elapsedMs / 7000.0;
-              final bytesProg = receivedBytes / targetBytes;
-              final prog = (0.15 + max(timeProg, bytesProg) * 0.38).clamp(0.15, 0.53);
-              onProgress(SpeedTestProgress(
-                phase: SpeedTestPhase.download,
-                isRunning: true,
-                currentMbps: currentMbps,
-                downloadMbps: currentMbps,
-                progress: prog,
-                statusText: '↓ ${currentMbps.toStringAsFixed(1)} Мбит/с',
-                downLatencyMs: finalDownLatency > 0 ? finalDownLatency : null,
-                downJitterMs: downJitter > 0 ? downJitter : null,
-                upLatencyMs: finalUpLatency > 0 ? finalUpLatency : null,
-                upJitterMs: upJitter > 0 ? upJitter : null,
-              ));
+            if (res.statusCode != 200 && res.statusCode != 206) {
+              throw HttpException('Статус сервера: ${res.statusCode}');
             }
 
-            if (elapsedMs >= 7000 || receivedBytes >= targetBytes) {
+            final responseLatency = handshakeSw.elapsedMilliseconds;
+            if (finalDownLatency <= 0) {
+              finalDownLatency = responseLatency;
+            }
+            if (finalUpLatency <= 0) {
+              finalUpLatency = finalDownLatency;
+            }
+
+            await for (final chunk in res) {
+              if (_isCancelled || _activeSessionId != sessionId) break;
+              if (firstByteSeen &&
+                  measureSw.elapsedMilliseconds >= downloadDurationMs) {
+                break;
+              }
+              if (!firstByteSeen) {
+                firstByteSeen = true;
+                measureSw.start();
+              }
+
+              totalReceivedBytes += chunk.length;
+              final elapsedMs = measureSw.elapsedMilliseconds;
+
+              final deltaSampleMs = elapsedMs - lastSampleMs;
+              if (deltaSampleMs >= sampleIntervalMs) {
+                final deltaBytes = totalReceivedBytes - lastSampleBytes;
+                if (deltaBytes > 0) {
+                  final sampleMbps = (deltaBytes * 8.0 / (1000 * 1000)) /
+                      (deltaSampleMs / 1000.0);
+                  samples.add(sampleMbps);
+                  recentWindows.add((bytes: deltaBytes, ms: deltaSampleMs));
+                  if (recentWindows.length > 3) {
+                    recentWindows.removeAt(0);
+                  }
+                }
+                lastSampleBytes = totalReceivedBytes;
+                lastSampleMs = elapsedMs;
+              }
+
+              if (elapsedMs - lastReportMs >= reportIntervalMs &&
+                  recentWindows.isNotEmpty) {
+                lastReportMs = elapsedMs;
+                int winBytes = 0;
+                int winMs = 0;
+                for (final w in recentWindows) {
+                  winBytes += w.bytes;
+                  winMs += w.ms;
+                }
+                final currentMbps = winMs > 0
+                    ? (winBytes * 8.0 / (1000 * 1000)) / (winMs / 1000.0)
+                    : 0.0;
+                final prog = (0.15 +
+                        (elapsedMs / downloadDurationMs).clamp(0.0, 1.0) * 0.38)
+                    .clamp(0.15, 0.53);
+                onProgress(SpeedTestProgress(
+                  phase: SpeedTestPhase.download,
+                  isRunning: true,
+                  currentMbps: currentMbps,
+                  downloadMbps: currentMbps,
+                  progress: prog,
+                  statusText: '↓ ${currentMbps.toStringAsFixed(1)} Мбит/с',
+                  downLatencyMs: finalDownLatency > 0 ? finalDownLatency : null,
+                  downJitterMs: downJitter > 0 ? downJitter : null,
+                  upLatencyMs: finalUpLatency > 0 ? finalUpLatency : null,
+                  upJitterMs: upJitter > 0 ? upJitter : null,
+                ));
+              }
+
+              if (elapsedMs >= downloadDurationMs) {
+                break;
+              }
+            }
+          }
+
+          await Future.wait(
+            List.generate(plan.streams, (_) => runStream()),
+          ).timeout(const Duration(milliseconds: downloadDurationMs + 5000));
+
+          measureSw.stop();
+          if (totalReceivedBytes > 0) {
+            final trailingMs = measureSw.elapsedMilliseconds - lastSampleMs;
+            final trailingBytes = totalReceivedBytes - lastSampleBytes;
+            if (trailingMs >= 150 && trailingBytes > 0) {
+              samples.add((trailingBytes * 8.0 / (1000 * 1000)) /
+                  (trailingMs / 1000.0));
+            }
+            final activeSec = measureSw.elapsedMilliseconds / 1000.0;
+            finalDownMbps = _computeDominantSpeedMbps(
+              samples,
+              totalBytes: totalReceivedBytes,
+              activeSec: activeSec,
+              warmUpFraction: 0.20,
+            );
+            if (finalDownMbps > 0.0) {
               break;
             }
           }
-
-          sw.stop();
-          final totalSec = sw.elapsedMilliseconds / 1000.0;
-          finalDownMbps = totalSec > 0.05
-              ? (receivedBytes * 8.0 / (1000 * 1000)) / totalSec
-              : 0.0;
-          break;
         } catch (e) {
           if (_isCancelled || _activeSessionId != sessionId) break;
+          if (totalReceivedBytes > 0 && samples.isNotEmpty) {
+            measureSw.stop();
+            final activeSec = measureSw.elapsedMilliseconds / 1000.0;
+            finalDownMbps = _computeDominantSpeedMbps(
+              samples,
+              totalBytes: totalReceivedBytes,
+              activeSec: activeSec,
+              warmUpFraction: 0.20,
+            );
+            if (finalDownMbps > 0.0) {
+              break;
+            }
+          }
           VpnService.logStructured(
             'Ошибка скачивания при замере скорости',
             level: LogLevel.warn,
             tag: 'SpeedTest',
             category: LogCategory.telemetry,
-            fields: {'url': testUrl, 'error': e.toString()},
+            fields: {'url': plan.url, 'error': e.toString()},
           );
-          if (testUrl == downloadUrls.last) {
-            finalDownMbps = 0.0;
-          }
+        } finally {
+          _closeClient(phaseClient);
+          phaseClient = null;
         }
       }
 
@@ -285,75 +442,143 @@ class SpeedTestService {
         'https://speed.cloudflare.com/__up',
       ];
 
+      const uploadDurationMs = 6000;
+      const initialBurstBytes = 131072; // 128 KB старт, адаптация до 4 MB
+      const minBurstBytes = 131072;
+      const maxBurstBytes = 4194304;
+      final uploadBuffer = _buildUploadBuffer(maxBurstBytes);
+
       for (final uploadUrl in uploadUrls) {
         if (_isCancelled || _activeSessionId != sessionId) break;
-        final sw = Stopwatch()..start();
-        int sentBytes = 0;
-        const targetUploadBytes = 3145728; // 3 MB эталонная порция
-        const chunkSize = 32768; // 32 KB chunk
-        final chunkData = Uint8List(chunkSize);
-        int lastReportMs = 0;
+
+        phaseClient = _createHttpClient();
+        _activeClient = phaseClient;
+
+        int totalUploadedBytes = 0;
+        double totalWireSec = 0.0;
+        final samples = <double>[];
+        final recentSamples = <double>[];
 
         try {
-          final req = await client.postUrl(Uri.parse(uploadUrl)).timeout(const Duration(seconds: 8));
-          if (_isCancelled || _activeSessionId != sessionId) break;
-          req.headers.set(HttpHeaders.userAgentHeader,
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
-          req.headers.set(HttpHeaders.contentTypeHeader, 'application/octet-stream');
-          req.headers.set(HttpHeaders.acceptHeader, '*/*');
-          req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store');
-          req.headers.chunkedTransferEncoding = true;
+          final uploadUri = Uri.parse(uploadUrl);
 
-          Stream<List<int>> uploadStream() async* {
-            while (sentBytes < targetUploadBytes) {
-              if (_isCancelled || _activeSessionId != sessionId) break;
-              sentBytes += chunkSize;
-              final elapsedMs = sw.elapsedMilliseconds;
-              if (elapsedMs - lastReportMs > 150 && elapsedMs > 50) {
-                lastReportMs = elapsedMs;
-                final elapsedSec = elapsedMs / 1000.0;
-                final currentMbps = (sentBytes * 8.0 / (1000 * 1000)) / elapsedSec;
-                final timeProg = elapsedMs / 6000.0;
-                final bytesProg = sentBytes / targetUploadBytes;
-                final prog = (0.55 + max(timeProg, bytesProg) * 0.40).clamp(0.55, 0.95);
-                onProgress(SpeedTestProgress(
-                  phase: SpeedTestPhase.upload,
-                  isRunning: true,
-                  currentMbps: currentMbps,
-                  downloadMbps: finalDownMbps,
-                  uploadMbps: currentMbps,
-                  progress: prog,
-                  statusText: '↑ ${currentMbps.toStringAsFixed(1)} Мбит/с',
-                  downLatencyMs: finalDownLatency > 0 ? finalDownLatency : null,
-                  downJitterMs: downJitter > 0 ? downJitter : null,
-                  upLatencyMs: finalUpLatency > 0 ? finalUpLatency : null,
-                  upJitterMs: upJitter > 0 ? upJitter : null,
-                ));
-              }
-              yield chunkData;
-              if (sw.elapsedMilliseconds >= 6000) {
-                break;
-              }
+          // Прогрев Keep-Alive соединения и замер фактического RTT ответа на POST
+          double liveRttSec =
+              (finalUpLatency > 0 ? finalUpLatency : 50) / 1000.0;
+          try {
+            final probeReq = await phaseClient
+                .postUrl(uploadUri)
+                .timeout(const Duration(seconds: 8));
+            if (_isCancelled || _activeSessionId != sessionId) break;
+            _applyCommonHeaders(probeReq);
+            probeReq.contentLength = 0;
+
+            final rttSw = Stopwatch()..start();
+            final probeRes =
+                await probeReq.close().timeout(const Duration(seconds: 5));
+            await probeRes.drain().timeout(const Duration(seconds: 3));
+            rttSw.stop();
+            if (probeRes.statusCode == 200 || probeRes.statusCode == 204) {
+              final probeRttSec = rttSw.elapsedMicroseconds / 1000000.0;
+              liveRttSec = finalUpLatency > 0
+                  ? min(probeRttSec, (finalUpLatency * 1.15) / 1000.0)
+                  : probeRttSec;
+            }
+          } catch (_) {
+            if (_isCancelled || _activeSessionId != sessionId) break;
+          }
+
+          final phaseSw = Stopwatch()..start();
+          int burstBytes = initialBurstBytes;
+
+          while (phaseSw.elapsedMilliseconds < uploadDurationMs) {
+            if (_isCancelled || _activeSessionId != sessionId) break;
+
+            final req = await phaseClient
+                .postUrl(uploadUri)
+                .timeout(const Duration(seconds: 8));
+            if (_isCancelled || _activeSessionId != sessionId) break;
+            _applyCommonHeaders(req, isBinaryUpload: true);
+            req.contentLength = burstBytes;
+
+            // Замеряем строго передачу текущей порции до подтверждения сервером (HTTP 200)
+            final burstSw = Stopwatch()..start();
+            req.add(Uint8List.sublistView(uploadBuffer, 0, burstBytes));
+            final res = await req.close().timeout(const Duration(seconds: 10));
+            await res.drain().timeout(const Duration(seconds: 4));
+            burstSw.stop();
+
+            if (_isCancelled || _activeSessionId != sessionId) break;
+            if (res.statusCode != 200 && res.statusCode != 204) {
+              throw HttpException('Статус сервера: ${res.statusCode}');
+            }
+
+            final burstSec = burstSw.elapsedMicroseconds / 1000000.0;
+            final rttAdjust = min(liveRttSec, burstSec * 0.35);
+            final wireSec = max(0.02, burstSec - rttAdjust);
+            final burstMbps = (burstBytes * 8.0 / (1000 * 1000)) / wireSec;
+
+            totalUploadedBytes += burstBytes;
+            totalWireSec += wireSec;
+            samples.add(burstMbps);
+            recentSamples.add(burstMbps);
+            if (recentSamples.length > 3) {
+              recentSamples.removeAt(0);
+            }
+
+            final currentMbps =
+                recentSamples.reduce((a, b) => a + b) / recentSamples.length;
+            final prog = (0.55 +
+                    (phaseSw.elapsedMilliseconds / uploadDurationMs)
+                            .clamp(0.0, 1.0) *
+                        0.40)
+                .clamp(0.55, 0.95);
+
+            onProgress(SpeedTestProgress(
+              phase: SpeedTestPhase.upload,
+              isRunning: true,
+              currentMbps: currentMbps,
+              downloadMbps: finalDownMbps,
+              uploadMbps: currentMbps,
+              progress: prog,
+              statusText: '↑ ${currentMbps.toStringAsFixed(1)} Мбит/с',
+              downLatencyMs: finalDownLatency > 0 ? finalDownLatency : null,
+              downJitterMs: downJitter > 0 ? downJitter : null,
+              upLatencyMs: finalUpLatency > 0 ? finalUpLatency : null,
+              upJitterMs: upJitter > 0 ? upJitter : null,
+            ));
+
+            if (burstSec < 0.35 && burstBytes < maxBurstBytes) {
+              burstBytes = min(maxBurstBytes, burstBytes * 2);
+            } else if (burstSec > 1.60 && burstBytes > minBurstBytes) {
+              burstBytes = max(minBurstBytes, burstBytes ~/ 2);
             }
           }
 
-          await req.addStream(uploadStream());
-          if (_isCancelled || _activeSessionId != sessionId) break;
-          final res = await req.close().timeout(const Duration(seconds: 8));
-          await res.drain().timeout(const Duration(seconds: 3));
-
-          if (res.statusCode != 200 && res.statusCode != 204) {
-            throw HttpException('Статус сервера: ${res.statusCode}');
+          if (totalUploadedBytes > 0) {
+            finalUpMbps = _computeDominantSpeedMbps(
+              samples,
+              totalBytes: totalUploadedBytes,
+              activeSec: totalWireSec,
+              warmUpFraction: 0.15,
+            );
+            if (finalUpMbps > 0.0) {
+              break;
+            }
           }
-
-          sw.stop();
-          final totalSec = sw.elapsedMilliseconds / 1000.0;
-          finalUpMbps = totalSec > 0.05
-              ? (sentBytes * 8.0 / (1000 * 1000)) / totalSec
-              : 0.0;
-          break;
         } catch (e) {
           if (_isCancelled || _activeSessionId != sessionId) break;
+          if (totalUploadedBytes > 0 && samples.isNotEmpty) {
+            finalUpMbps = _computeDominantSpeedMbps(
+              samples,
+              totalBytes: totalUploadedBytes,
+              activeSec: totalWireSec,
+              warmUpFraction: 0.15,
+            );
+            if (finalUpMbps > 0.0) {
+              break;
+            }
+          }
           VpnService.logStructured(
             'Ошибка загрузки (upload) при замере скорости',
             level: LogLevel.warn,
@@ -362,6 +587,9 @@ class SpeedTestService {
             fields: {'url': uploadUrl, 'error': e.toString()},
           );
           finalUpMbps = 0.0;
+        } finally {
+          _closeClient(phaseClient);
+          phaseClient = null;
         }
       }
 
@@ -425,12 +653,7 @@ class SpeedTestService {
       );
       return null;
     } finally {
-      try {
-        client.close(force: true);
-      } catch (_) {}
-      if (_activeClient == client) {
-        _activeClient = null;
-      }
+      _closeClient(phaseClient);
     }
   }
 }
