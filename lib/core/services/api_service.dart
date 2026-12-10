@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
@@ -9,6 +10,10 @@ import 'storage_service.dart';
 import 'vpn_service.dart';
 
 class ApiService {
+  static final StreamController<UserProfile> _profileController =
+      StreamController<UserProfile>.broadcast();
+
+  static Stream<UserProfile> get profileStream => _profileController.stream;
   static http.Client get _httpClient {
     final io = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
@@ -142,7 +147,7 @@ class ApiService {
       },
     );
 
-    return UserProfile(
+    final profile = UserProfile(
       token: cleanToken,
       clientName: clientName,
       planName: 'Выделенный XHTTP канал',
@@ -151,5 +156,7 @@ class ApiService {
       expiresAt: expires,
       rawSingboxConfig: rawJson,
     );
+    _profileController.add(profile);
+    return profile;
   }
 }

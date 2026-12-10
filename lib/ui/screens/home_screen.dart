@@ -62,6 +62,7 @@ class _HomeScreenState extends State<HomeScreen>
   StreamSubscription<TrafficStats>? _trafficSub;
   StreamSubscription<LogEntry>? _logsSub;
   StreamSubscription<UpdateState>? _updateSub;
+  StreamSubscription<UserProfile>? _profileSub;
   UpdateState _updateState = UpdateService.state;
   Timer? _miniRevealTimer;
   final List<LogEntry> _miniRevealQueue = [];
@@ -257,6 +258,15 @@ class _HomeScreenState extends State<HomeScreen>
     _updateSub = UpdateService.stateStream.listen((state) {
       if (mounted) {
         setState(() => _updateState = state);
+      }
+    });
+
+    _profileSub = ApiService.profileStream.listen((prof) {
+      if (mounted && !_isProfileRefreshing) {
+        setState(() {
+          _profile = prof;
+          _isLoading = false;
+        });
       }
     });
 
@@ -515,6 +525,7 @@ class _HomeScreenState extends State<HomeScreen>
     _trafficSub?.cancel();
     _logsSub?.cancel();
     _updateSub?.cancel();
+    _profileSub?.cancel();
     _miniRevealTimer?.cancel();
     _stopPingTimer();
     _cancelAndCloseConnections();

@@ -89,8 +89,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _setDesktopMode(String mode) async {
+    if (_desktopMode == mode) return;
     setState(() => _desktopMode = mode);
     await StorageService.setDesktopMode(mode);
+    await _reapplyTunnelIfRunning();
   }
 
   Future<void> _toggleAutoConnect(bool val) async {
@@ -578,18 +580,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.terminal_rounded, color: AppColors.cyberCyan, size: 24),
-              title: const Text(
-                'Терминал логов ядра и Android',
-                style: TextStyle(
+              title: Text(
+                Platform.isAndroid
+                    ? 'Терминал логов ядра и Android'
+                    : (Platform.isMacOS
+                        ? 'Терминал логов ядра и macOS'
+                        : 'Терминал логов ядра и системы'),
+                style: const TextStyle(
                   color: AppColors.textPrimary,
                   fontSize: 13,
                   fontWeight: FontWeight.bold,
                   fontFamily: 'monospace',
                 ),
               ),
-              subtitle: const Text(
-                'Просмотр журнала работы sing-box (libbox), сетевых интерфейсов, DNS и ошибок соединения.',
-                style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
+              subtitle: Text(
+                Platform.isAndroid || Platform.isIOS
+                    ? 'Просмотр журнала работы sing-box (libbox), сетевых интерфейсов, DNS и ошибок соединения.'
+                    : 'Просмотр журнала работы sing-box, сетевых интерфейсов, DNS и ошибок соединения.',
+                style: const TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
               ),
               trailing: const Icon(Icons.arrow_forward_ios_rounded, color: AppColors.cyberCyan, size: 14),
               onTap: () {
@@ -687,9 +695,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   style: const TextStyle(color: AppColors.textPrimary, fontWeight: FontWeight.bold, fontFamily: 'monospace'),
                 ),
                 const SizedBox(height: 4),
-                const Text(
-                  'Ядро: sing-box (libbox core) • VLESS + XHTTP',
-                  style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
+                Text(
+                  Platform.isAndroid || Platform.isIOS
+                      ? 'Ядро: sing-box (libbox core) • VLESS + XHTTP'
+                      : 'Ядро: sing-box • VLESS + XHTTP',
+                  style: const TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
                 ),
                 const SizedBox(height: 12),
                 InkWell(

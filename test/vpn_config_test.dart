@@ -250,5 +250,27 @@ void main() {
       final remoteUdp = (preparedUdp['dns']['servers'] as List).first as Map<String, dynamic>;
       expect(remoteUdp['type'], 'tcp');
     });
+
+    test('injects clash_api controller and secret when provided for desktop telemetry', () {
+      final raw = jsonEncode({
+        'dns': {'servers': [], 'rules': []},
+        'outbounds': [],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(
+          raw,
+          routingMode: AppConstants.routeModeSmart,
+          clashApiController: '127.0.0.1:19090',
+          clashApiSecret: 'test-secret-token',
+        ),
+      ) as Map<String, dynamic>;
+
+      final clashApi = (prepared['experimental'] as Map<String, dynamic>)['clash_api']
+          as Map<String, dynamic>;
+      expect(clashApi['external_controller'], '127.0.0.1:19090');
+      expect(clashApi['secret'], 'test-secret-token');
+    });
   });
 }

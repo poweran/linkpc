@@ -84,15 +84,25 @@ void _initDeepLinks() {
   }
 }
 
-void _handleIncomingUri(Uri uri) {
+Future<void> _handleIncomingUri(Uri uri) async {
   if (uri.scheme == 'linkpc') {
     final subUrl = uri.queryParameters['url'];
     final token = uri.queryParameters['token'];
     final target = subUrl ?? token;
     if (target != null && target.isNotEmpty) {
       final clean = ApiService.normalizeToken(target);
-      StorageService.saveToken(clean);
-      ApiService.fetchProfile(clean);
+      await StorageService.saveToken(clean);
+      try {
+        await ApiService.fetchProfile(clean);
+      } catch (err) {
+        VpnService.logStructured(
+          'Ошибка обработки deep link подписки',
+          level: LogLevel.warn,
+          tag: 'App',
+          category: LogCategory.telemetry,
+          fields: {'error': err.toString()},
+        );
+      }
     }
   }
 }

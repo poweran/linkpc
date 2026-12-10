@@ -126,6 +126,13 @@ jobs:
             echo "build_macos=false" >> "$GITHUB_OUTPUT"
             echo "build_ios=false" >> "$GITHUB_OUTPUT"
             echo "build_linux=false" >> "$GITHUB_OUTPUT"
+          elif echo "$TAG" | grep -qE -- '-(mac|macos)$'; then
+            echo "Explicit macOS build requested via tag: $TAG"
+            echo "build_android=false" >> "$GITHUB_OUTPUT"
+            echo "build_windows=false" >> "$GITHUB_OUTPUT"
+            echo "build_macos=true" >> "$GITHUB_OUTPUT"
+            echo "build_ios=false" >> "$GITHUB_OUTPUT"
+            echo "build_linux=false" >> "$GITHUB_OUTPUT"
           else
             PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
             if [ -n "$PREV_TAG" ]; then
@@ -141,27 +148,36 @@ jobs:
             HAS_MACOS=$(echo "$CHANGED" | grep -q '^macos/' && echo "true" || echo "false")
             HAS_IOS=$(echo "$CHANGED" | grep -q '^ios/' && echo "true" || echo "false")
             HAS_LINUX=$(echo "$CHANGED" | grep -q '^linux/' && echo "true" || echo "false")
+            HAS_SHARED=$(echo "$CHANGED" | grep -vE '^(android|windows|macos|ios|linux|\.github|test)/|^(pubspec\.yaml|pubspec\.lock|lib/core/constants/app_constants\.dart|AGENTS\.md|README\.md)$' | grep -q . && echo "true" || echo "false")
 
             # Smart target selection:
             # - Build Windows only if windows/ files changed or explicitly tagged (-win / -all)
-            # - Build Android if android/ or common code changed, or if no desktop native target was touched
+            # - Build Android if android/ or shared code changed, or if no platform-specific directory was touched
+            # - Build macOS if macos/ or shared code changed
             BUILD_WINDOWS="false"
             BUILD_ANDROID="false"
+            BUILD_MACOS="false"
 
             if [ "$HAS_WINDOWS" = "true" ]; then
               BUILD_WINDOWS="true"
             fi
 
-            if [ "$HAS_ANDROID" = "true" ] || [ "$HAS_WINDOWS" = "false" ]; then
+            if [ "$HAS_ANDROID" = "true" ] || [ "$HAS_SHARED" = "true" ]; then
               BUILD_ANDROID="true"
+            elif [ "$HAS_WINDOWS" = "false" ] && [ "$HAS_MACOS" = "false" ] && [ "$HAS_IOS" = "false" ] && [ "$HAS_LINUX" = "false" ]; then
+              BUILD_ANDROID="true"
+            fi
+
+            if [ "$HAS_MACOS" = "true" ] || [ "$HAS_SHARED" = "true" ]; then
+              BUILD_MACOS="true"
             fi
 
             echo "build_android=$BUILD_ANDROID" >> "$GITHUB_OUTPUT"
             echo "build_windows=$BUILD_WINDOWS" >> "$GITHUB_OUTPUT"
-            echo "build_macos=$HAS_MACOS" >> "$GITHUB_OUTPUT"
+            echo "build_macos=$BUILD_MACOS" >> "$GITHUB_OUTPUT"
             echo "build_ios=$HAS_IOS" >> "$GITHUB_OUTPUT"
             echo "build_linux=$HAS_LINUX" >> "$GITHUB_OUTPUT"
-            echo "Plan: Android=$BUILD_ANDROID, Windows=$BUILD_WINDOWS, macOS=$HAS_MACOS, iOS=$HAS_IOS, Linux=$HAS_LINUX"
+            echo "Plan: Android=$BUILD_ANDROID, Windows=$BUILD_WINDOWS, macOS=$BUILD_MACOS, iOS=$HAS_IOS, Linux=$HAS_LINUX (shared=$HAS_SHARED)"
           fi
 
       - name: Create or Update GitHub Release Entry
@@ -319,18 +335,25 @@ jobs:
         run: |
           flutter build macos --release --dart-define=APP_VERSION=${{ needs.prepare-release.outputs.tag }}
           
-          # Bundle universal sing-box core into linkpc.app
+          # Bundle universal sing-box core into linkpc.app (matching Android 1.14.4 with 1.13.19 fallback)
           echo "Downloading sing-box binaries for arm64 and amd64..."
-          curl -L -o sb_arm64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v1.13.19/sing-box-1.13.19-darwin-arm64.tar.gz"
-          curl -L -o sb_amd64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v1.13.19/sing-box-1.13.19-darwin-amd64.tar.gz"
+          SB_VER="1.14.4"
+          if ! curl -fL --retry 3 --connect-timeout 15 -o sb_arm64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-darwin-arm64.tar.gz" || \
+             ! curl -fL --retry 3 --connect-timeout 15 -o sb_amd64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-darwin-amd64.tar.gz"; then
+            echo "Falling back to sing-box v1.13.19..."
+            SB_VER="1.13.19"
+            curl -fL --retry 3 --connect-timeout 15 -o sb_arm64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-darwin-arm64.tar.gz"
+            curl -fL --retry 3 --connect-timeout 15 -o sb_amd64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-darwin-amd64.tar.gz"
+          fi
           mkdir -p sb_arm sb_intel
           tar -xzf sb_arm64.tar.gz -C sb_arm
           tar -xzf sb_amd64.tar.gz -C sb_intel
-          
+
           DEST="build/macos/Build/Products/Release/linkpc.app/Contents/MacOS/sing-box"
-          echo "Creating universal binary with lipo..."
+          echo "Creating universal binary (v${SB_VER}) with lipo..."
           lipo -create -output "$DEST" sb_arm/*/sing-box sb_intel/*/sing-box
           chmod +x "$DEST"
+          lipo -info "$DEST"
           
           # Sign sing-box binary, then sign the entire bundle ad-hoc
           codesign --force --sign - "$DEST"

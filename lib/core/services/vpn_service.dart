@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -14,13 +15,22 @@ import 'storage_service.dart';
 class VpnService {
   static const MethodChannel _channel = MethodChannel(AppConstants.tunnelChannel);
   static const EventChannel _eventChannel = EventChannel(AppConstants.eventChannel);
+  static const MethodChannel _macOsChannel = MethodChannel(AppConstants.macOsChannel);
 
   static final StreamController<VpnStatus> _statusController = StreamController<VpnStatus>.broadcast();
   static final StreamController<TrafficStats> _trafficController = StreamController<TrafficStats>.broadcast();
 
   static VpnStatus _currentStatus = VpnStatus.disconnected;
   static TrafficStats _currentTraffic = TrafficStats.empty();
-  static Timer? _statsTimer;
+  static Timer? _desktopDurationTimer;
+  static WebSocket? _desktopTrafficWs;
+  static WebSocket? _desktopConnectionsWs;
+  static int _desktopTelemetrySessionId = 0;
+  static int _desktopLastRawUpSpeed = 0;
+  static int _desktopLastRawDownSpeed = 0;
+  static int _desktopLastTotalUp = 0;
+  static int _desktopLastTotalDown = 0;
+  static DateTime? _lastTraySyncAt;
   static DateTime? _connectedTimestamp;
   static Process? _desktopProcess;
 
@@ -47,7 +57,61 @@ class VpnService {
           );
         },
       );
+    } else if (Platform.isMacOS) {
+      _macOsChannel.setMethodCallHandler(_handleMacOsMethodCall);
+      _syncMacOsTray(force: true);
     }
+  }
+
+  static Future<dynamic> _handleMacOsMethodCall(MethodCall call) async {
+    if (call.method != 'trayAction') return null;
+    final action = call.arguments?.toString() ?? '';
+    switch (action) {
+      case 'connect':
+        final config = StorageService.getCachedConfig();
+        if (config != null && config.isNotEmpty) {
+          await startTunnel(config, routingMode: StorageService.getRoutingMode());
+        } else {
+          try {
+            await _macOsChannel.invokeMethod('showWindow');
+          } catch (_) {}
+        }
+        break;
+      case 'disconnect':
+        await stopTunnel();
+        break;
+      case 'reconnect':
+        final config = StorageService.getCachedConfig();
+        if (config != null && config.isNotEmpty) {
+          await stopTunnel();
+          await Future.delayed(const Duration(milliseconds: 350));
+          await startTunnel(config, routingMode: StorageService.getRoutingMode());
+        }
+        break;
+      case 'quit':
+        await stopTunnel();
+        exit(0);
+    }
+    return null;
+  }
+
+  static void _syncMacOsTray({bool force = false}) {
+    if (!Platform.isMacOS) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastTraySyncAt != null &&
+        now.difference(_lastTraySyncAt!).inMilliseconds < 900) {
+      return;
+    }
+    _lastTraySyncAt = now;
+    _macOsChannel.invokeMethod('updateTrayState', {
+      'status': _currentStatus.name,
+      'routingMode': StorageService.getRoutingMode(),
+      'desktopMode': StorageService.getDesktopMode(),
+      'downSpeed': _currentTraffic.downloadSpeedBytesPerSec,
+      'upSpeed': _currentTraffic.uploadSpeedBytesPerSec,
+      'totalBytes': _currentTraffic.totalDownloadedBytes + _currentTraffic.totalUploadedBytes,
+    }).catchError((_) {});
   }
 
   static int _lastTotalDown = 0;
@@ -79,69 +143,12 @@ class VpnService {
         final totalUp = (event['total_up'] as num?)?.toInt() ?? 0;
         final totalDown = (event['total_down'] as num?)?.toInt() ?? 0;
 
-        final now = DateTime.now();
-        double effectiveDownSpeed = 0.0;
-        double effectiveUpSpeed = 0.0;
-
-        // Calculate accurate real-time speed from cumulative byte delta over exact elapsed wall-clock time
-        if (_lastTrafficTimestamp != null && (_lastTotalDown > 0 || _lastTotalUp > 0)) {
-          final elapsedSec = now.difference(_lastTrafficTimestamp!).inMicroseconds / 1000000.0;
-          if (elapsedSec > 0.1 && elapsedSec < 10.0) {
-            final deltaDown = totalDown >= _lastTotalDown ? (totalDown - _lastTotalDown) : 0;
-            final deltaUp = totalUp >= _lastTotalUp ? (totalUp - _lastTotalUp) : 0;
-
-            effectiveDownSpeed = deltaDown / elapsedSec;
-            effectiveUpSpeed = deltaUp / elapsedSec;
-          }
-        }
-
-        // Fallback to raw speed only if cumulative delta is not yet available (first sample)
-        if (effectiveDownSpeed <= 0 && rawDownSpeed > 0) {
-          effectiveDownSpeed = rawDownSpeed.toDouble();
-        }
-        if (effectiveUpSpeed <= 0 && rawUpSpeed > 0) {
-          effectiveUpSpeed = rawUpSpeed.toDouble();
-        }
-
-        _lastTotalDown = totalDown;
-        _lastTotalUp = totalUp;
-        _lastTrafficTimestamp = now;
-
-        // Apply Exponential Moving Average (EMA) for responsive and stable speed display
-        if (effectiveDownSpeed > 0) {
-          _smoothedDownSpeed = _smoothedDownSpeed > 0
-              ? (_smoothedDownSpeed * 0.4 + effectiveDownSpeed * 0.6)
-              : effectiveDownSpeed;
-        } else {
-          _smoothedDownSpeed = _smoothedDownSpeed * 0.65;
-          if (_smoothedDownSpeed < 64) _smoothedDownSpeed = 0.0;
-        }
-
-        if (effectiveUpSpeed > 0) {
-          _smoothedUpSpeed = _smoothedUpSpeed > 0
-              ? (_smoothedUpSpeed * 0.4 + effectiveUpSpeed * 0.6)
-              : effectiveUpSpeed;
-        } else {
-          _smoothedUpSpeed = _smoothedUpSpeed * 0.65;
-          if (_smoothedUpSpeed < 64) _smoothedUpSpeed = 0.0;
-        }
-
-        Duration duration = Duration.zero;
-        if (_connectedTimestamp == null && _currentStatus == VpnStatus.connected) {
-          _connectedTimestamp = now;
-        }
-        if (_connectedTimestamp != null) {
-          duration = now.difference(_connectedTimestamp!);
-        }
-
-        _currentTraffic = _currentTraffic.copyWith(
-          uploadSpeedBytesPerSec: _smoothedUpSpeed.round(),
-          downloadSpeedBytesPerSec: _smoothedDownSpeed.round(),
-          totalUploadedBytes: totalUp,
-          totalDownloadedBytes: totalDown,
-          sessionDuration: duration,
+        _processTrafficSample(
+          rawUpSpeed: rawUpSpeed,
+          rawDownSpeed: rawDownSpeed,
+          totalUp: totalUp,
+          totalDown: totalDown,
         );
-        _trafficController.add(_currentTraffic);
       } else if (type == 'log') {
         final rawEntry = event['entry'] ?? event['message'];
         if (rawEntry != null) {
@@ -152,6 +159,78 @@ class VpnService {
         LogService.ingestNativeBatch(rawEntries);
       }
     }
+  }
+
+  static void _processTrafficSample({
+    required int rawUpSpeed,
+    required int rawDownSpeed,
+    required int totalUp,
+    required int totalDown,
+  }) {
+    final now = DateTime.now();
+    double effectiveDownSpeed = 0.0;
+    double effectiveUpSpeed = 0.0;
+
+    // Calculate accurate real-time speed from cumulative byte delta over exact elapsed wall-clock time
+    if (_lastTrafficTimestamp != null && (_lastTotalDown > 0 || _lastTotalUp > 0)) {
+      final elapsedSec = now.difference(_lastTrafficTimestamp!).inMicroseconds / 1000000.0;
+      if (elapsedSec > 0.1 && elapsedSec < 10.0) {
+        final deltaDown = totalDown >= _lastTotalDown ? (totalDown - _lastTotalDown) : 0;
+        final deltaUp = totalUp >= _lastTotalUp ? (totalUp - _lastTotalUp) : 0;
+
+        effectiveDownSpeed = deltaDown / elapsedSec;
+        effectiveUpSpeed = deltaUp / elapsedSec;
+      }
+    }
+
+    // Fallback to raw speed only if cumulative delta is not yet available (first sample or instantaneous spike)
+    if (effectiveDownSpeed <= 0 && rawDownSpeed > 0) {
+      effectiveDownSpeed = rawDownSpeed.toDouble();
+    }
+    if (effectiveUpSpeed <= 0 && rawUpSpeed > 0) {
+      effectiveUpSpeed = rawUpSpeed.toDouble();
+    }
+
+    _lastTotalDown = totalDown;
+    _lastTotalUp = totalUp;
+    _lastTrafficTimestamp = now;
+
+    // Apply Exponential Moving Average (EMA) for responsive and stable speed display
+    if (effectiveDownSpeed > 0) {
+      _smoothedDownSpeed = _smoothedDownSpeed > 0
+          ? (_smoothedDownSpeed * 0.4 + effectiveDownSpeed * 0.6)
+          : effectiveDownSpeed;
+    } else {
+      _smoothedDownSpeed = _smoothedDownSpeed * 0.65;
+      if (_smoothedDownSpeed < 64) _smoothedDownSpeed = 0.0;
+    }
+
+    if (effectiveUpSpeed > 0) {
+      _smoothedUpSpeed = _smoothedUpSpeed > 0
+          ? (_smoothedUpSpeed * 0.4 + effectiveUpSpeed * 0.6)
+          : effectiveUpSpeed;
+    } else {
+      _smoothedUpSpeed = _smoothedUpSpeed * 0.65;
+      if (_smoothedUpSpeed < 64) _smoothedUpSpeed = 0.0;
+    }
+
+    Duration duration = Duration.zero;
+    if (_connectedTimestamp == null && _currentStatus == VpnStatus.connected) {
+      _connectedTimestamp = now;
+    }
+    if (_connectedTimestamp != null) {
+      duration = now.difference(_connectedTimestamp!);
+    }
+
+    _currentTraffic = _currentTraffic.copyWith(
+      uploadSpeedBytesPerSec: _smoothedUpSpeed.round(),
+      downloadSpeedBytesPerSec: _smoothedDownSpeed.round(),
+      totalUploadedBytes: totalUp,
+      totalDownloadedBytes: totalDown,
+      sessionDuration: duration,
+    );
+    _trafficController.add(_currentTraffic);
+    _syncMacOsTray();
   }
 
   static VpnStatus _parseStatus(String s) {
@@ -182,10 +261,9 @@ class VpnService {
           : Duration.zero;
       _currentTraffic = _currentTraffic.copyWith(sessionDuration: duration);
       _trafficController.add(_currentTraffic);
-      _startStatsSimulation();
     } else if (s == VpnStatus.connecting) {
       _connectedTimestamp = null;
-      _stopStatsSimulation();
+      _stopDesktopTelemetry();
       _lastTotalDown = 0;
       _lastTotalUp = 0;
       _lastTrafficTimestamp = null;
@@ -195,7 +273,7 @@ class VpnService {
       _trafficController.add(_currentTraffic);
     } else if (s == VpnStatus.disconnected || s == VpnStatus.error) {
       _connectedTimestamp = null;
-      _stopStatsSimulation();
+      _stopDesktopTelemetry();
       _lastTotalDown = 0;
       _lastTotalUp = 0;
       _lastTrafficTimestamp = null;
@@ -205,6 +283,7 @@ class VpnService {
       _trafficController.add(_currentTraffic);
     }
     _statusController.add(s);
+    _syncMacOsTray(force: true);
   }
 
   static List<LogEntry> get logHistory => LogService.entries;
@@ -381,6 +460,8 @@ class VpnService {
     bool enableTun = true,
     String? cacheFilePath,
     bool enableAdBlock = true,
+    String? clashApiController,
+    String? clashApiSecret,
   }) {
     try {
       final map = json.decode(rawConfig) as Map<String, dynamic>;
@@ -721,6 +802,16 @@ class VpnService {
         cacheFile['path'] ??= 'cache.db';
       }
       experimental['cache_file'] = cacheFile;
+      if (clashApiController != null && clashApiController.isNotEmpty) {
+        final clashApi = experimental['clash_api'] is Map
+            ? Map<String, dynamic>.from(experimental['clash_api'] as Map)
+            : <String, dynamic>{};
+        clashApi['external_controller'] = clashApiController;
+        if (clashApiSecret != null && clashApiSecret.isNotEmpty) {
+          clashApi['secret'] = clashApiSecret;
+        }
+        experimental['clash_api'] = clashApi;
+      }
       map['experimental'] = experimental;
 
       return const JsonEncoder.withIndent('  ').convert(map);
@@ -849,6 +940,94 @@ class VpnService {
     }
   }
 
+  static Future<int> _allocateLoopbackPort() async {
+    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = socket.port;
+    await socket.close();
+    return port;
+  }
+
+  static String _generateClashSecret() {
+    const chars = 'abcdef0123456789';
+    final rng = Random.secure();
+    return List.generate(24, (_) => chars[rng.nextInt(chars.length)]).join();
+  }
+
+  static Future<bool> _isMacOsHelperCurrent(String bundledPath, String helperPath) async {
+    if (!File(helperPath).existsSync()) return false;
+    try {
+      final check = await Process.run('sudo', ['-n', helperPath, 'version']);
+      if (check.exitCode != 0) return false;
+      final bundledVer = await Process.run(bundledPath, ['version']);
+      if (bundledVer.exitCode == 0) {
+        final a = bundledVer.stdout.toString().trim();
+        final b = check.stdout.toString().trim();
+        if (a.isNotEmpty && b.isNotEmpty && a != b) {
+          logStructured(
+            'Обнаружена новая версия ядра sing-box, требуется обновление системного TUN модуля',
+            tag: 'TUN',
+            category: LogCategory.network,
+          );
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> _terminateMacOsSingBoxProcesses() async {
+    try {
+      await Process.run('sudo', ['-n', '/usr/bin/pkill', '-f', 'linkpc-sing-box']);
+    } catch (_) {}
+
+    // Wait briefly for utun teardown and port release so reconnects don't race
+    for (int i = 0; i < 12; i++) {
+      try {
+        final pgrep = await Process.run('/usr/bin/pgrep', ['-f', 'linkpc-sing-box']);
+        if (pgrep.exitCode != 0) break;
+      } catch (_) {
+        break;
+      }
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
+  static void _attachDesktopProcessListeners(
+    Process proc, {
+    required void Function(int code) onExit,
+  }) {
+    const utf8Decoder = Utf8Decoder(allowMalformed: true);
+    proc.stdout
+        .transform(utf8Decoder)
+        .transform(const LineSplitter())
+        .listen((line) {
+      LogService.logRaw(line, defaultTag: 'box');
+    });
+
+    proc.stderr
+        .transform(utf8Decoder)
+        .transform(const LineSplitter())
+        .listen((line) {
+      LogService.logRaw(line, defaultTag: 'box');
+    });
+
+    proc.exitCode.then((code) {
+      onExit(code);
+      logStructured(
+        'Ядро sing-box завершило работу',
+        level: code == 0 ? LogLevel.info : LogLevel.warn,
+        tag: 'Core',
+        category: LogCategory.core,
+        fields: {'exitCode': code},
+      );
+      if (_currentStatus == VpnStatus.connected) {
+        stopTunnel();
+      }
+    });
+  }
+
   /// Start VPN Tunnel
   static Future<void> startTunnel(String rawConfig, {required String routingMode}) async {
     if (_currentStatus.isBusy || _currentStatus.isConnected) return;
@@ -863,23 +1042,37 @@ class VpnService {
       fields: {'routingMode': routingMode, 'tun': isTun},
     );
 
+    final isDesktop = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
     final cacheFilePath = await _resolveDesktopCacheFilePath();
     final enableAdBlock = StorageService.getAdBlock();
+    int? clashApiPort;
+    String? clashApiSecret;
+    if (isDesktop) {
+      try {
+        clashApiPort = await _allocateLoopbackPort();
+        clashApiSecret = _generateClashSecret();
+      } catch (_) {}
+    }
+
     final processedConfig = prepareConfig(
       rawConfig,
       routingMode: routingMode,
       enableTun: isTun,
       cacheFilePath: cacheFilePath,
       enableAdBlock: enableAdBlock,
+      clashApiController: clashApiPort != null ? '127.0.0.1:$clashApiPort' : null,
+      clashApiSecret: clashApiSecret,
     );
 
     // Desktop handling: Windows, macOS, Linux
-    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+    if (isDesktop) {
       await _startDesktopTunnel(
         processedConfig,
         rawConfig: rawConfig,
         routingMode: routingMode,
         isTun: isTun,
+        clashApiPort: clashApiPort,
+        clashApiSecret: clashApiSecret,
       );
       return;
     }
@@ -929,6 +1122,8 @@ class VpnService {
     required String rawConfig,
     required String routingMode,
     required bool isTun,
+    int? clashApiPort,
+    String? clashApiSecret,
   }) async {
     final binaryPath = await _findOrDownloadSingBox();
     if (binaryPath == null) {
@@ -974,6 +1169,8 @@ class VpnService {
         configFile.path,
         rawConfig: rawConfig,
         routingMode: routingMode,
+        clashApiPort: clashApiPort,
+        clashApiSecret: clashApiSecret,
       );
       return;
     }
@@ -983,6 +1180,8 @@ class VpnService {
       binaryPath,
       configFile.path,
       isMacProxy: Platform.isMacOS && !isTun,
+      clashApiPort: clashApiPort,
+      clashApiSecret: clashApiSecret,
     );
   }
 
@@ -992,26 +1191,18 @@ class VpnService {
     String configFilePath, {
     required String rawConfig,
     required String routingMode,
+    int? clashApiPort,
+    String? clashApiSecret,
   }) async {
     const helperBinary = AppConstants.macOsHelperBinary;
 
-    // 1. Terminate any previous orphaned instance
-    try {
-      await Process.run('sudo', ['-n', '/usr/bin/pkill', '-f', 'linkpc-sing-box']);
-    } catch (_) {}
+    // 1. Terminate any previous orphaned instance and wait for clean utun release
+    await _terminateMacOsSingBoxProcesses();
 
-    // 2. Check if helper binary exists and has passwordless sudo authorization
-    bool isAuthorized = false;
-    if (File(helperBinary).existsSync()) {
-      try {
-        final check = await Process.run('sudo', ['-n', helperBinary, 'version']);
-        if (check.exitCode == 0) {
-          isAuthorized = true;
-        }
-      } catch (_) {}
-    }
+    // 2. Check if helper binary exists, matches bundled core version, and has passwordless sudo authorization
+    bool isAuthorized = await _isMacOsHelperCurrent(binaryPath, helperBinary);
 
-    // 3. If not authorized, ask the user once via native macOS administrator prompt
+    // 3. If not authorized or outdated, ask the user once via native macOS administrator prompt
     if (!isAuthorized) {
       logStructured(
         'Запрос прав администратора macOS для включения TUN режима',
@@ -1037,11 +1228,19 @@ class VpnService {
           enableTun: false,
           cacheFilePath: cacheFilePath,
           enableAdBlock: enableAdBlock,
+          clashApiController: clashApiPort != null ? '127.0.0.1:$clashApiPort' : null,
+          clashApiSecret: clashApiSecret,
         );
         final tempDir = await getTemporaryDirectory();
         final configFile = File('${tempDir.path}${Platform.pathSeparator}linkpc_config.json');
         await configFile.writeAsString(proxyConfig);
-        await _startDesktopStandardTunnel(binaryPath, configFile.path, isMacProxy: true);
+        await _startDesktopStandardTunnel(
+          binaryPath,
+          configFile.path,
+          isMacProxy: true,
+          clashApiPort: clashApiPort,
+          clashApiSecret: clashApiSecret,
+        );
         return;
       }
     }
@@ -1060,36 +1259,15 @@ class VpnService {
         mode: ProcessStartMode.normal,
       );
 
-      _desktopProcess!.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box');
-      });
-
-      _desktopProcess!.stderr
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box');
-      });
-
       bool processExited = false;
       int? earlyExitCode;
-      _desktopProcess!.exitCode.then((code) {
-        processExited = true;
-        earlyExitCode = code;
-        logStructured(
-          'Ядро sing-box завершило работу',
-          level: code == 0 ? LogLevel.info : LogLevel.warn,
-          tag: 'Core',
-          category: LogCategory.core,
-          fields: {'exitCode': code},
-        );
-        if (_currentStatus == VpnStatus.connected) {
-          stopTunnel();
-        }
-      });
+      _attachDesktopProcessListeners(
+        _desktopProcess!,
+        onExit: (code) {
+          processExited = true;
+          earlyExitCode = code;
+        },
+      );
 
       // Wait 800ms for sing-box to initialize utun and install routing tables
       await Future.delayed(const Duration(milliseconds: 800));
@@ -1115,6 +1293,7 @@ class VpnService {
         category: LogCategory.network,
       );
       _setStatus(VpnStatus.connected);
+      _startDesktopTelemetry(port: clashApiPort, secret: clashApiSecret);
     } catch (e) {
       logStructured(
         'Ошибка запуска процесса TUN',
@@ -1177,6 +1356,8 @@ class VpnService {
     String binaryPath,
     String configFilePath, {
     bool isMacProxy = false,
+    int? clashApiPort,
+    String? clashApiSecret,
   }) async {
     logStructured(
       'Запуск ядра sing-box',
@@ -1194,36 +1375,15 @@ class VpnService {
         mode: ProcessStartMode.normal,
       );
 
-      _desktopProcess!.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box');
-      });
-
-      _desktopProcess!.stderr
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen((line) {
-        LogService.logRaw(line, defaultTag: 'box');
-      });
-
       bool processExited = false;
       int? earlyExitCode;
-      _desktopProcess!.exitCode.then((code) {
-        processExited = true;
-        earlyExitCode = code;
-        logStructured(
-          'Ядро sing-box завершило работу',
-          level: code == 0 ? LogLevel.info : LogLevel.warn,
-          tag: 'Core',
-          category: LogCategory.core,
-          fields: {'exitCode': code},
-        );
-        if (_currentStatus == VpnStatus.connected) {
-          stopTunnel();
-        }
-      });
+      _attachDesktopProcessListeners(
+        _desktopProcess!,
+        onExit: (code) {
+          processExited = true;
+          earlyExitCode = code;
+        },
+      );
 
       // Allow 700ms for sing-box to bind 127.0.0.1:2080
       await Future.delayed(const Duration(milliseconds: 700));
@@ -1264,6 +1424,7 @@ class VpnService {
         category: LogCategory.service,
       );
       _setStatus(VpnStatus.connected);
+      _startDesktopTelemetry(port: clashApiPort, secret: clashApiSecret);
     } catch (e) {
       logStructured(
         'Ошибка запуска процесса sing-box',
@@ -1281,6 +1442,7 @@ class VpnService {
     if (_currentStatus == VpnStatus.disconnected) return;
 
     _setStatus(VpnStatus.disconnecting);
+    _stopDesktopTelemetry();
     logStructured(
       'Остановка сетевого шлюза linkpc...',
       tag: 'Service',
@@ -1290,9 +1452,7 @@ class VpnService {
     if (Platform.isWindows) {
       await _setWindowsProxy(enabled: false);
     } else if (Platform.isMacOS) {
-      try {
-        await Process.run('sudo', ['-n', '/usr/bin/pkill', '-f', 'linkpc-sing-box']);
-      } catch (_) {}
+      await _terminateMacOsSingBoxProcesses();
       await _setMacOsProxy(enabled: false);
     }
 
@@ -1388,6 +1548,17 @@ class VpnService {
           await Process.run('networksetup', ['-setwebproxy', service, host, port.toString()]);
           await Process.run('networksetup', ['-setsecurewebproxy', service, host, port.toString()]);
           await Process.run('networksetup', ['-setsocksfirewallproxy', service, host, port.toString()]);
+          await Process.run('networksetup', [
+            '-setproxybypassdomains',
+            service,
+            'localhost',
+            '127.0.0.1',
+            '*.local',
+            '169.254/16',
+            '10.0.0.0/8',
+            '172.16.0.0/12',
+            '192.168.0.0/16',
+          ]);
         } else {
           logStructured(
             'Отключение системного прокси macOS',
@@ -1398,6 +1569,7 @@ class VpnService {
           await Process.run('networksetup', ['-setwebproxystate', service, 'off']);
           await Process.run('networksetup', ['-setsecurewebproxystate', service, 'off']);
           await Process.run('networksetup', ['-setsocksfirewallproxystate', service, 'off']);
+          await Process.run('networksetup', ['-setproxybypassdomains', service, 'Empty']);
         }
       }
     } catch (e) {
@@ -1435,32 +1607,130 @@ class VpnService {
     return physical.isNotEmpty ? physical : (services.isNotEmpty ? services : ['Wi-Fi', 'Ethernet']);
   }
 
-  static void _startStatsSimulation() {
-    if (Platform.isAndroid || Platform.isIOS) return; // Mobile platforms receive real telemetry from libbox
-    _statsTimer?.cancel();
-    _statsTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (_currentStatus != VpnStatus.connected) return;
+  static void _startDesktopTelemetry({int? port, String? secret}) {
+    if (Platform.isAndroid || Platform.isIOS) return;
+    _stopDesktopTelemetry();
 
+    final sessionId = ++_desktopTelemetrySessionId;
+    _desktopLastRawUpSpeed = 0;
+    _desktopLastRawDownSpeed = 0;
+    _desktopLastTotalUp = 0;
+    _desktopLastTotalDown = 0;
+
+    // Keep session duration clock moving smoothly even when traffic is idle
+    _desktopDurationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_currentStatus != VpnStatus.connected || _desktopTelemetrySessionId != sessionId) return;
       final duration = _connectedTimestamp != null
           ? DateTime.now().difference(_connectedTimestamp!)
           : Duration.zero;
-
-      final dlSpeed = 1024 * 1024 * 3 + (DateTime.now().millisecond * 4000);
-      final ulSpeed = 1024 * 320 + (DateTime.now().millisecond * 800);
-
-      _currentTraffic = _currentTraffic.copyWith(
-        downloadSpeedBytesPerSec: dlSpeed,
-        uploadSpeedBytesPerSec: ulSpeed,
-        totalDownloadedBytes: _currentTraffic.totalDownloadedBytes + dlSpeed,
-        totalUploadedBytes: _currentTraffic.totalUploadedBytes + ulSpeed,
-        sessionDuration: duration,
-      );
+      _currentTraffic = _currentTraffic.copyWith(sessionDuration: duration);
       _trafficController.add(_currentTraffic);
+      _syncMacOsTray();
     });
+
+    if (port == null || port <= 0) return;
+
+    final headers = <String, dynamic>{
+      if (secret != null && secret.isNotEmpty) 'Authorization': 'Bearer $secret',
+    };
+
+    _connectDesktopWebSocket(
+      url: 'ws://127.0.0.1:$port/traffic',
+      headers: headers,
+      sessionId: sessionId,
+      onAssign: (ws) => _desktopTrafficWs = ws,
+      onMessage: (data) {
+        final up = (data['up'] as num?)?.toInt() ?? 0;
+        final down = (data['down'] as num?)?.toInt() ?? 0;
+        _desktopLastRawUpSpeed = up;
+        _desktopLastRawDownSpeed = down;
+        _processTrafficSample(
+          rawUpSpeed: up,
+          rawDownSpeed: down,
+          totalUp: _desktopLastTotalUp,
+          totalDown: _desktopLastTotalDown,
+        );
+      },
+    );
+
+    _connectDesktopWebSocket(
+      url: 'ws://127.0.0.1:$port/connections',
+      headers: headers,
+      sessionId: sessionId,
+      onAssign: (ws) => _desktopConnectionsWs = ws,
+      onMessage: (data) {
+        final totalUp = (data['uploadTotal'] as num?)?.toInt() ?? _desktopLastTotalUp;
+        final totalDown = (data['downloadTotal'] as num?)?.toInt() ?? _desktopLastTotalDown;
+        _desktopLastTotalUp = totalUp;
+        _desktopLastTotalDown = totalDown;
+        _processTrafficSample(
+          rawUpSpeed: _desktopLastRawUpSpeed,
+          rawDownSpeed: _desktopLastRawDownSpeed,
+          totalUp: totalUp,
+          totalDown: totalDown,
+        );
+      },
+    );
   }
 
-  static void _stopStatsSimulation() {
-    _statsTimer?.cancel();
-    _statsTimer = null;
+  static Future<void> _connectDesktopWebSocket({
+    required String url,
+    required Map<String, dynamic> headers,
+    required int sessionId,
+    required void Function(WebSocket ws) onAssign,
+    required void Function(Map<String, dynamic> data) onMessage,
+  }) async {
+    for (int attempt = 0; attempt < 6; attempt++) {
+      if (_currentStatus != VpnStatus.connected || _desktopTelemetrySessionId != sessionId) {
+        return;
+      }
+      try {
+        final ws = await WebSocket.connect(url, headers: headers).timeout(const Duration(seconds: 3));
+        if (_currentStatus != VpnStatus.connected || _desktopTelemetrySessionId != sessionId) {
+          await ws.close();
+          return;
+        }
+        onAssign(ws);
+        ws.listen(
+          (raw) {
+            if (_currentStatus != VpnStatus.connected || _desktopTelemetrySessionId != sessionId) {
+              return;
+            }
+            if (raw is String && raw.isNotEmpty) {
+              try {
+                final decoded = json.decode(raw);
+                if (decoded is Map<String, dynamic>) {
+                  onMessage(decoded);
+                }
+              } catch (_) {}
+            }
+          },
+          onError: (_) {},
+          onDone: () {},
+          cancelOnError: true,
+        );
+        return;
+      } catch (_) {
+        await Future.delayed(const Duration(milliseconds: 300));
+      }
+    }
+  }
+
+  static void _stopDesktopTelemetry() {
+    _desktopTelemetrySessionId++;
+    _desktopDurationTimer?.cancel();
+    _desktopDurationTimer = null;
+    try {
+      _desktopTrafficWs?.close();
+    } catch (_) {}
+    _desktopTrafficWs = null;
+    try {
+      _desktopConnectionsWs?.close();
+    } catch (_) {}
+    _desktopConnectionsWs = null;
+    _desktopLastRawUpSpeed = 0;
+    _desktopLastRawDownSpeed = 0;
+    _desktopLastTotalUp = 0;
+    _desktopLastTotalDown = 0;
   }
 }

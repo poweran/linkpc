@@ -543,8 +543,22 @@ class UpdateService {
     }
   }
 
+  static HttpClient _createUpdateHttpClient({
+    Duration connectionTimeout = const Duration(seconds: 10),
+  }) {
+    final client = HttpClient()..connectionTimeout = connectionTimeout;
+    if ((Platform.isMacOS || Platform.isWindows || Platform.isLinux) &&
+        VpnService.status.isConnected &&
+        StorageService.getDesktopMode() == AppConstants.desktopModeProxy) {
+      client.findProxy = (uri) => 'PROXY 127.0.0.1:2080; DIRECT';
+    }
+    return client;
+  }
+
   static Future<AppReleaseInfo?> _fetchLatestCompatibleRelease() async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    final client = _createUpdateHttpClient(
+      connectionTimeout: const Duration(seconds: 10),
+    );
     try {
       final uri = Uri.parse(AppConstants.githubReleasesApiUrl);
       final req = await client.getUrl(uri);
@@ -671,7 +685,9 @@ class UpdateService {
       },
     );
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final client = _createUpdateHttpClient(
+      connectionTimeout: const Duration(seconds: 15),
+    );
     IOSink? sink;
     File? partFile;
 
@@ -1153,6 +1169,12 @@ try { Remove-Item -Path '$tempEscaped' -Recurse -Force -ErrorAction SilentlyCont
       throw Exception('Не удалось определить путь .app bundle');
     }
     final appBundlePath = '${exePath.substring(0, markerIdx)}.app';
+    if (appBundlePath.startsWith('/Volumes/') ||
+        appBundlePath.contains('/AppTranslocation/')) {
+      throw Exception(
+        'Переместите linkpc.app в папку «Программы» (/Applications) перед обновлением',
+      );
+    }
     final parentDir = Directory(appBundlePath).parent.path;
 
     final tempDir = File(zipPath).parent;
@@ -1176,15 +1198,32 @@ try { Remove-Item -Path '$tempEscaped' -Recurse -Force -ErrorAction SilentlyCont
     }
 
     final writable = await _isDirectoryWritable(parentDir);
-    await VpnService.stopTunnel();
+    final shouldRestoreTunnel =
+        VpnService.status.isConnected || VpnService.status.isBusy;
+    _restoreTunnelAfterInstallCancel = shouldRestoreTunnel;
+    if (shouldRestoreTunnel) {
+      await VpnService.stopTunnel();
+    }
 
     final scriptPath = '${tempDir.path}/apply_update.sh';
     final qNewApp = _escapeShSingleQuote(newAppDir.path);
     final qOldApp = _escapeShSingleQuote(appBundlePath);
+    final qBackupApp = _escapeShSingleQuote('$appBundlePath.bak');
     final qTemp = _escapeShSingleQuote(tempDir.path);
 
-    final updateBlock =
-        'rm -rf $qOldApp && mv $qNewApp $qOldApp && (xattr -cr $qOldApp 2>/dev/null || true)';
+    final updateBlock = '''
+rm -rf $qBackupApp
+if [ -d $qOldApp ]; then
+  mv $qOldApp $qBackupApp || exit 1
+fi
+if mv $qNewApp $qOldApp; then
+  rm -rf $qBackupApp
+  xattr -cr $qOldApp 2>/dev/null || true
+else
+  rm -rf $qOldApp
+  mv $qBackupApp $qOldApp 2>/dev/null || true
+  exit 1
+fi''';
 
     String scriptBody;
     if (writable) {
@@ -1202,14 +1241,23 @@ rm -rf $qTemp
       final privScriptPath = '${tempDir.path}/apply_priv.sh';
       await File(privScriptPath).writeAsString('#!/bin/sh\n$updateBlock\n', flush: true);
       await Process.run('chmod', ['+x', privScriptPath]);
-      final qPrivScript = _escapeShSingleQuote(privScriptPath);
+
+      final scptPath = '${tempDir.path}/elevate.scpt';
+      final escapedPrivForAppleScript = privScriptPath
+          .replaceAll('\\', '\\\\')
+          .replaceAll('"', '\\"');
+      await File(scptPath).writeAsString(
+        'do shell script "/bin/sh " & quoted form of "$escapedPrivForAppleScript" with administrator privileges\n',
+        flush: true,
+      );
+      final qScpt = _escapeShSingleQuote(scptPath);
       scriptBody = '''#!/bin/sh
 APP_PID=$pid
 while kill -0 "\$APP_PID" 2>/dev/null; do
   sleep 0.2
 done
 sleep 0.3
-osascript -e "do shell script \\"$qPrivScript\\" with administrator privileges"
+osascript $qScpt
 open -n $qOldApp
 rm -rf $qTemp
 ''';
@@ -1218,6 +1266,7 @@ rm -rf $qTemp
     await File(scriptPath).writeAsString(scriptBody, flush: true);
     await Process.run('chmod', ['+x', scriptPath]);
 
+    _restoreTunnelAfterInstallCancel = false;
     await Process.start(
       '/bin/sh',
       [scriptPath],
