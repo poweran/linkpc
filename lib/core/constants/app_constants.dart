@@ -3,7 +3,7 @@ class AppConstants {
 
   /// Injected at compile-time via: flutter build ... --dart-define=APP_VERSION=v1.0.20
   /// Defaults to latest tag if not provided during build
-  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.105');
+  static const String rawVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'v1.0.106');
 
   /// Clean semantic version without 'v' prefix (e.g. '1.0.17')
   static String get appVersion =>
@@ -29,11 +29,12 @@ class AppConstants {
   static const String githubLatestReleaseUrl =
       'https://github.com/$githubOwner/$githubRepo/releases/latest';
 
-  // Method Channels (Flutter <-> Native libbox / macOS)
+  // Method Channels (Flutter <-> Native libbox / Desktop)
   static const String tunnelChannel = 'net.linkpc.client/tunnel';
   static const String eventChannel = 'net.linkpc.client/events';
   static const String updateChannel = 'net.linkpc.client/update';
   static const String macOsChannel = 'net.linkpc.client/macos';
+  static const String windowsChannel = 'net.linkpc.client/windows';
 
   // Preferences Keys
   static const String prefUserToken = 'linkpc_user_token';

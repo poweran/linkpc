@@ -39,6 +39,15 @@ class Win32Window {
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();
 
+  // Hide the current window (used when minimizing to system tray).
+  void Hide();
+
+  // Restore from minimized/hidden state and bring to foreground.
+  void RestoreAndFocus();
+
+  // Sets minimum logical window size (in 96-DPI logical pixels).
+  void SetMinSize(unsigned int min_width, unsigned int min_height);
+
   // Release OS resources associated with window.
   void Destroy();
 
@@ -91,6 +100,8 @@ class Win32Window {
   static void UpdateTheme(HWND const window);
 
   bool quit_on_close_ = false;
+  unsigned int min_width_ = 420;
+  unsigned int min_height_ = 620;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

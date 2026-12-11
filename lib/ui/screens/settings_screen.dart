@@ -343,11 +343,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 20),
 
-          // macOS Network Mode Section
-          if (Platform.isMacOS) ...[
-            const Text(
-              'РЕЖИМ СЕТИ MACOS',
-              style: TextStyle(
+          // Desktop Network Mode Section (macOS & Windows)
+          if (Platform.isMacOS || Platform.isWindows) ...[
+            Text(
+              Platform.isMacOS ? 'РЕЖИМ СЕТИ MACOS' : 'РЕЖИМ СЕТИ WINDOWS',
+              style: const TextStyle(
                 color: AppColors.cyberCyan,
                 fontSize: 11,
                 fontWeight: FontWeight.bold,
@@ -375,9 +375,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         fontFamily: 'monospace',
                       ),
                     ),
-                    subtitle: const Text(
-                      '100% сетевого трафика (все программы, терминал, мессенджеры, игры, DNS) направляется через защищенный VPN-адаптер. При первом подключении запрашивает подтверждение паролем администратора.',
-                      style: TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
+                    subtitle: Text(
+                      Platform.isMacOS
+                          ? '100% сетевого трафика (все программы, терминал, мессенджеры, игры, DNS) направляется через защищенный VPN-адаптер. При первом подключении запрашивает подтверждение паролем администратора.'
+                          : '100% сетевого трафика (все программы, терминал, мессенджеры, игры, DNS) направляется через защищенный Wintun VPN-адаптер. Запрашивает права администратора (UAC).',
+                      style: const TextStyle(color: AppColors.textMuted, fontSize: 11, fontFamily: 'monospace'),
                     ),
                   ),
                   const Divider(height: 1, color: AppColors.border),
@@ -585,7 +587,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ? 'Терминал логов ядра и Android'
                     : (Platform.isMacOS
                         ? 'Терминал логов ядра и macOS'
-                        : 'Терминал логов ядра и системы'),
+                        : (Platform.isWindows
+                            ? 'Терминал логов ядра и Windows'
+                            : 'Терминал логов ядра и системы')),
                 style: const TextStyle(
                   color: AppColors.textPrimary,
                   fontSize: 13,

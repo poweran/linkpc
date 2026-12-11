@@ -134,14 +134,44 @@ bool Win32Window::Create(const std::wstring& title,
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double scale_factor = dpi / 96.0;
 
+  int scaled_width = Scale(size.width, scale_factor);
+  int scaled_height = Scale(size.height, scale_factor);
+  int pos_x = Scale(origin.x, scale_factor);
+  int pos_y = Scale(origin.y, scale_factor);
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(MONITORINFO);
+  if (::GetMonitorInfoW(monitor, &mi)) {
+    int work_w = mi.rcWork.right - mi.rcWork.left;
+    int work_h = mi.rcWork.bottom - mi.rcWork.top;
+    if (scaled_height > work_h - 32) {
+      scaled_height = work_h - 32;
+    }
+    if (scaled_width > work_w - 32) {
+      scaled_width = work_w - 32;
+    }
+    pos_x = mi.rcWork.left + (work_w - scaled_width) / 2;
+    pos_y = mi.rcWork.top + (work_h - scaled_height) / 2;
+  }
+
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+      pos_x, pos_y, scaled_width, scaled_height,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
     return false;
+  }
+
+  // Allow WM_COPYDATA from non-elevated instances even when running elevated (TUN mode).
+  using ChangeWindowMessageFilterExFn =
+      BOOL(WINAPI*)(HWND, UINT, DWORD, PCHANGEFILTERSTRUCT);
+  if (HMODULE user32 = ::GetModuleHandleW(L"user32.dll")) {
+    auto fn = reinterpret_cast<ChangeWindowMessageFilterExFn>(
+        ::GetProcAddress(user32, "ChangeWindowMessageFilterEx"));
+    if (fn != nullptr) {
+      fn(window, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    }
   }
 
   UpdateTheme(window);
@@ -151,6 +181,27 @@ bool Win32Window::Create(const std::wstring& title,
 
 bool Win32Window::Show() {
   return ShowWindow(window_handle_, SW_SHOWNORMAL);
+}
+
+void Win32Window::Hide() {
+  if (window_handle_) {
+    ShowWindow(window_handle_, SW_HIDE);
+  }
+}
+
+void Win32Window::RestoreAndFocus() {
+  if (!window_handle_) return;
+  if (::IsIconic(window_handle_)) {
+    ::ShowWindow(window_handle_, SW_RESTORE);
+  } else {
+    ::ShowWindow(window_handle_, SW_SHOW);
+  }
+  ::SetForegroundWindow(window_handle_);
+}
+
+void Win32Window::SetMinSize(unsigned int min_width, unsigned int min_height) {
+  min_width_ = min_width;
+  min_height_ = min_height;
 }
 
 // static
@@ -179,6 +230,16 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+      double scale = dpi / 96.0;
+      mmi->ptMinTrackSize.x = Scale(static_cast<int>(min_width_), scale);
+      mmi->ptMinTrackSize.y = Scale(static_cast<int>(min_height_), scale);
+      return 0;
+    }
+
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();

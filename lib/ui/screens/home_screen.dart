@@ -315,6 +315,14 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
+    final pendingTunConnect = VpnService.consumePendingAutoConnect();
+    if (pendingTunConnect && _status == VpnStatus.disconnected) {
+      final cached = StorageService.getCachedConfig();
+      if (cached != null && cached.isNotEmpty) {
+        unawaited(VpnService.startTunnel(cached, routingMode: _routingMode));
+      }
+    }
+
     await _loadProfile(token);
 
     if (_shouldMeasure) {
@@ -323,7 +331,8 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     // Auto-connect if enabled
-    if (StorageService.getAutoConnect() && _status == VpnStatus.disconnected) {
+    if ((StorageService.getAutoConnect() || pendingTunConnect) &&
+        _status == VpnStatus.disconnected) {
       _toggleVpn();
     }
   }

@@ -272,5 +272,31 @@ void main() {
       expect(clashApi['external_controller'], '127.0.0.1:19090');
       expect(clashApi['secret'], 'test-secret-token');
     });
+
+    test('injects tun-in with gvisor and auto_route when TUN is enabled', () {
+      final raw = jsonEncode({
+        'dns': {'servers': [], 'rules': []},
+        'outbounds': [],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(
+          raw,
+          routingMode: AppConstants.routeModeSmart,
+          forceTunForTest: true,
+        ),
+      ) as Map<String, dynamic>;
+
+      final inbounds = (prepared['inbounds'] as List).cast<Map<String, dynamic>>();
+      expect(inbounds.any((i) => i['type'] == 'mixed' && i['listen_port'] == 2080), isTrue);
+      final tun = inbounds.firstWhere((i) => i['type'] == 'tun');
+      expect(tun['tag'], 'tun-in');
+      expect(tun['stack'], 'gvisor');
+      expect(tun['auto_route'], true);
+      expect(tun['strict_route'], false);
+      expect(tun['endpoint_independent_nat'], true);
+      expect(tun['address'], ['172.19.0.1/30']);
+    });
   });
 }

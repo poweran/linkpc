@@ -151,14 +151,14 @@ jobs:
             HAS_SHARED=$(echo "$CHANGED" | grep -vE '^(android|windows|macos|ios|linux|\.github|test)/|^(pubspec\.yaml|pubspec\.lock|lib/core/constants/app_constants\.dart|AGENTS\.md|README\.md)$' | grep -q . && echo "true" || echo "false")
 
             # Smart target selection:
-            # - Build Windows only if windows/ files changed or explicitly tagged (-win / -all)
+            # - Build Windows if windows/ or shared code changed (or explicitly tagged -win / -all)
             # - Build Android if android/ or shared code changed, or if no platform-specific directory was touched
             # - Build macOS if macos/ or shared code changed
             BUILD_WINDOWS="false"
             BUILD_ANDROID="false"
             BUILD_MACOS="false"
 
-            if [ "$HAS_WINDOWS" = "true" ]; then
+            if [ "$HAS_WINDOWS" = "true" ] || [ "$HAS_SHARED" = "true" ]; then
               BUILD_WINDOWS="true"
             fi
 
@@ -218,19 +218,27 @@ jobs:
 
       - name: Bundle sing-box core and wintun
         run: |
+          $releaseDir = "build\windows\x64\runner\Release"
           try {
-            Invoke-WebRequest -Uri "https://vless.linkpc.net/downloads/sing-box.exe" -OutFile "build\windows\x64\runner\Release\sing-box.exe"
+            curl.exe -fL --retry 3 -o sb.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "v1.14.4 download failed" }
+            Expand-Archive -Path sb.zip -DestinationPath sb_t -Force
+            Get-ChildItem -Path sb_t -Recurse -Filter "sing-box.exe" | Select-Object -First 1 | Copy-Item -Destination "$releaseDir\sing-box.exe" -Force
           } catch {
-            curl.exe -L -o sb.zip "https://github.com/SagerNet/sing-box/releases/download/v1.13.19/sing-box-1.13.19-windows-amd64.zip"
-            Expand-Archive -Path sb.zip -DestinationPath sb_t
-            Get-ChildItem -Path sb_t -Recurse -Filter "sing-box.exe" | Copy-Item -Destination "build\windows\x64\runner\Release\"
+            try {
+              Invoke-WebRequest -Uri "https://vless.linkpc.net/downloads/sing-box.exe" -OutFile "$releaseDir\sing-box.exe"
+            } catch {
+              curl.exe -fL -o sb.zip "https://github.com/SagerNet/sing-box/releases/download/v1.13.19/sing-box-1.13.19-windows-amd64.zip"
+              Expand-Archive -Path sb.zip -DestinationPath sb_t -Force
+              Get-ChildItem -Path sb_t -Recurse -Filter "sing-box.exe" | Select-Object -First 1 | Copy-Item -Destination "$releaseDir\sing-box.exe" -Force
+            }
           }
           try {
-            Invoke-WebRequest -Uri "https://vless.linkpc.net/downloads/wintun.dll" -OutFile "build\windows\x64\runner\Release\wintun.dll"
+            Invoke-WebRequest -Uri "https://vless.linkpc.net/downloads/wintun.dll" -OutFile "$releaseDir\wintun.dll"
           } catch {
-            curl.exe -L -o wt.zip "https://www.wintun.net/builds/wintun-0.14.1.zip"
-            Expand-Archive -Path wt.zip -DestinationPath wt_t
-            Copy-Item "wt_t\wintun\bin\amd64\wintun.dll" -Destination "build\windows\x64\runner\Release\"
+            curl.exe -fL -o wt.zip "https://www.wintun.net/builds/wintun-0.14.1.zip"
+            Expand-Archive -Path wt.zip -DestinationPath wt_t -Force
+            Copy-Item "wt_t\wintun\bin\amd64\wintun.dll" -Destination "$releaseDir\wintun.dll" -Force
           }
 
       - name: Package Windows Zip

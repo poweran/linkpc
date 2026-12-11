@@ -16,6 +16,7 @@ class VpnService {
   static const MethodChannel _channel = MethodChannel(AppConstants.tunnelChannel);
   static const EventChannel _eventChannel = EventChannel(AppConstants.eventChannel);
   static const MethodChannel _macOsChannel = MethodChannel(AppConstants.macOsChannel);
+  static const MethodChannel _windowsChannel = MethodChannel(AppConstants.windowsChannel);
 
   static final StreamController<VpnStatus> _statusController = StreamController<VpnStatus>.broadcast();
   static final StreamController<TrafficStats> _trafficController = StreamController<TrafficStats>.broadcast();
@@ -33,6 +34,24 @@ class VpnService {
   static DateTime? _lastTraySyncAt;
   static DateTime? _connectedTimestamp;
   static Process? _desktopProcess;
+  static bool _pendingAutoConnect = false;
+  static Future<void> Function(Uri uri)? onExternalDeepLink;
+
+  static void markPendingAutoConnect() {
+    _pendingAutoConnect = true;
+  }
+
+  static bool consumePendingAutoConnect() {
+    final val = _pendingAutoConnect;
+    _pendingAutoConnect = false;
+    return val;
+  }
+
+  static MethodChannel? get _activeDesktopTrayChannel {
+    if (Platform.isMacOS) return _macOsChannel;
+    if (Platform.isWindows) return _windowsChannel;
+    return null;
+  }
 
   static VpnStatus get status => _currentStatus;
   static TrafficStats get traffic => _currentTraffic;
@@ -57,13 +76,23 @@ class VpnService {
           );
         },
       );
-    } else if (Platform.isMacOS) {
-      _macOsChannel.setMethodCallHandler(_handleMacOsMethodCall);
-      _syncMacOsTray(force: true);
+    } else if (Platform.isMacOS || Platform.isWindows) {
+      _activeDesktopTrayChannel?.setMethodCallHandler(_handleDesktopTrayMethodCall);
+      _syncDesktopTray(force: true);
     }
   }
 
-  static Future<dynamic> _handleMacOsMethodCall(MethodCall call) async {
+  static Future<dynamic> _handleDesktopTrayMethodCall(MethodCall call) async {
+    if (call.method == 'onDeepLink') {
+      final raw = call.arguments?.toString().trim() ?? '';
+      if (raw.isNotEmpty) {
+        final uri = Uri.tryParse(raw);
+        if (uri != null) {
+          await onExternalDeepLink?.call(uri);
+        }
+      }
+      return null;
+    }
     if (call.method != 'trayAction') return null;
     final action = call.arguments?.toString() ?? '';
     switch (action) {
@@ -73,7 +102,7 @@ class VpnService {
           await startTunnel(config, routingMode: StorageService.getRoutingMode());
         } else {
           try {
-            await _macOsChannel.invokeMethod('showWindow');
+            await _activeDesktopTrayChannel?.invokeMethod('showWindow');
           } catch (_) {}
         }
         break;
@@ -95,8 +124,9 @@ class VpnService {
     return null;
   }
 
-  static void _syncMacOsTray({bool force = false}) {
-    if (!Platform.isMacOS) return;
+  static void _syncDesktopTray({bool force = false}) {
+    final channel = _activeDesktopTrayChannel;
+    if (channel == null) return;
     final now = DateTime.now();
     if (!force &&
         _lastTraySyncAt != null &&
@@ -104,7 +134,7 @@ class VpnService {
       return;
     }
     _lastTraySyncAt = now;
-    _macOsChannel.invokeMethod('updateTrayState', {
+    channel.invokeMethod('updateTrayState', {
       'status': _currentStatus.name,
       'routingMode': StorageService.getRoutingMode(),
       'desktopMode': StorageService.getDesktopMode(),
@@ -230,7 +260,7 @@ class VpnService {
       sessionDuration: duration,
     );
     _trafficController.add(_currentTraffic);
-    _syncMacOsTray();
+    _syncDesktopTray();
   }
 
   static VpnStatus _parseStatus(String s) {
@@ -283,7 +313,7 @@ class VpnService {
       _trafficController.add(_currentTraffic);
     }
     _statusController.add(s);
-    _syncMacOsTray(force: true);
+    _syncDesktopTray(force: true);
   }
 
   static List<LogEntry> get logHistory => LogService.entries;
@@ -462,6 +492,7 @@ class VpnService {
     bool enableAdBlock = true,
     String? clashApiController,
     String? clashApiSecret,
+    bool forceTunForTest = false,
   }) {
     try {
       final map = json.decode(rawConfig) as Map<String, dynamic>;
@@ -484,15 +515,18 @@ class VpnService {
         }
       ];
 
-      // Inject TUN inbound on Mobile (Android / iOS) and macOS (when enableTun is active)
+      // Inject TUN inbound on Mobile (Android / iOS), macOS, and Windows (when enableTun is active)
       // Must use "gvisor" stack on mobile (Android/iOS) because non-root VpnService cannot use kernel system stack.
       // MTU 1400 is ideal for mobile LTE/5G carriers to avoid outer packet fragmentation.
-      if (Platform.isAndroid || Platform.isIOS || (Platform.isMacOS && enableTun)) {
+      if (Platform.isAndroid ||
+          Platform.isIOS ||
+          forceTunForTest ||
+          ((Platform.isMacOS || Platform.isWindows) && enableTun)) {
         final tunInbound = <String, dynamic>{
           "type": "tun",
           "tag": "tun-in",
           "address": ["172.19.0.1/30"],
-          "mtu": Platform.isMacOS ? 9000 : 1400,
+          "mtu": Platform.isMacOS ? 9000 : (Platform.isWindows ? 1500 : 1400),
           "auto_route": true,
           "strict_route": false,
           "stack": "gvisor",
@@ -1175,11 +1209,185 @@ class VpnService {
       return;
     }
 
-    // Standard desktop execution (Windows, Linux, or macOS System Proxy mode)
+    // On Windows in TUN mode, run elevated via UAC + Wintun (or fall back to System Proxy if declined)
+    if (Platform.isWindows && isTun) {
+      await _startWindowsTunTunnel(
+        binaryPath,
+        configFile.path,
+        rawConfig: rawConfig,
+        routingMode: routingMode,
+        clashApiPort: clashApiPort,
+        clashApiSecret: clashApiSecret,
+      );
+      return;
+    }
+
+    // Standard desktop execution (Linux, or Windows/macOS System Proxy mode)
     await _startDesktopStandardTunnel(
       binaryPath,
       configFile.path,
       isMacProxy: Platform.isMacOS && !isTun,
+      isWindowsProxy: Platform.isWindows && !isTun,
+      clashApiPort: clashApiPort,
+      clashApiSecret: clashApiSecret,
+    );
+  }
+
+  /// Ensures wintun.dll is available next to sing-box.exe on Windows for TUN mode
+  static Future<bool> _ensureWindowsWintun(String targetDir) async {
+    final adjacent = File('$targetDir\\wintun.dll');
+    if (adjacent.existsSync() && adjacent.lengthSync() > 50000) {
+      return true;
+    }
+    final appDir = File(Platform.resolvedExecutable).parent.path;
+    final appWintun = File('$appDir\\wintun.dll');
+    if (appWintun.existsSync() && appWintun.lengthSync() > 50000) {
+      try {
+        await appWintun.copy(adjacent.path);
+        return true;
+      } catch (_) {}
+    }
+
+    logStructured(
+      'Загрузка драйвера Wintun для TUN режима Windows...',
+      tag: 'TUN',
+      category: LogCategory.network,
+    );
+    try {
+      final res = await http
+          .get(Uri.parse('https://vless.linkpc.net/downloads/wintun.dll'))
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode == 200 && res.bodyBytes.length > 50000) {
+        await adjacent.parent.create(recursive: true);
+        await adjacent.writeAsBytes(res.bodyBytes);
+        return true;
+      }
+    } catch (e) {
+      logStructured(
+        'Не удалось загрузить wintun.dll',
+        level: LogLevel.warn,
+        tag: 'TUN',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
+    }
+    return false;
+  }
+
+  static Future<void> _fallbackToDesktopProxy(
+    String binaryPath, {
+    required String rawConfig,
+    required String routingMode,
+    int? clashApiPort,
+    String? clashApiSecret,
+  }) async {
+    final cacheFilePath = await _resolveDesktopCacheFilePath();
+    final enableAdBlock = StorageService.getAdBlock();
+    final proxyConfig = prepareConfig(
+      rawConfig,
+      routingMode: routingMode,
+      enableTun: false,
+      cacheFilePath: cacheFilePath,
+      enableAdBlock: enableAdBlock,
+      clashApiController: clashApiPort != null ? '127.0.0.1:$clashApiPort' : null,
+      clashApiSecret: clashApiSecret,
+    );
+    final tempDir = await getTemporaryDirectory();
+    final configFile = File('${tempDir.path}${Platform.pathSeparator}linkpc_config.json');
+    await configFile.writeAsString(proxyConfig);
+    await _startDesktopStandardTunnel(
+      binaryPath,
+      configFile.path,
+      isMacProxy: Platform.isMacOS,
+      isWindowsProxy: Platform.isWindows,
+      clashApiPort: clashApiPort,
+      clashApiSecret: clashApiSecret,
+    );
+  }
+
+  /// Windows TUN Runner (routes entire system traffic via Wintun with UAC elevation)
+  static Future<void> _startWindowsTunTunnel(
+    String binaryPath,
+    String configFilePath, {
+    required String rawConfig,
+    required String routingMode,
+    int? clashApiPort,
+    String? clashApiSecret,
+  }) async {
+    bool isAdmin = false;
+    try {
+      isAdmin = await _windowsChannel.invokeMethod<bool>('isElevated') ?? false;
+    } catch (_) {}
+
+    if (!isAdmin) {
+      logStructured(
+        'Запрос прав администратора Windows (UAC) для включения TUN режима',
+        tag: 'TUN',
+        category: LogCategory.network,
+      );
+      bool launched = false;
+      try {
+        launched = await _windowsChannel.invokeMethod<bool>('relaunchElevated') ?? false;
+      } catch (_) {}
+
+      if (launched) {
+        logStructured(
+          'Перезапуск linkpc с правами администратора для активации TUN...',
+          tag: 'TUN',
+          category: LogCategory.network,
+        );
+        await Future.delayed(const Duration(milliseconds: 120));
+        exit(0);
+      }
+
+      logStructured(
+        'Права администратора не предоставлены, переход в режим системного прокси',
+        level: LogLevel.warn,
+        tag: 'TUN',
+        category: LogCategory.network,
+      );
+      await _fallbackToDesktopProxy(
+        binaryPath,
+        rawConfig: rawConfig,
+        routingMode: routingMode,
+        clashApiPort: clashApiPort,
+        clashApiSecret: clashApiSecret,
+      );
+      return;
+    }
+
+    final wintunOk = await _ensureWindowsWintun(File(binaryPath).parent.path);
+    if (!wintunOk) {
+      logStructured(
+        'wintun.dll не найден, переход в режим системного прокси Windows',
+        level: LogLevel.warn,
+        tag: 'TUN',
+        category: LogCategory.network,
+      );
+      await _fallbackToDesktopProxy(
+        binaryPath,
+        rawConfig: rawConfig,
+        routingMode: routingMode,
+        clashApiPort: clashApiPort,
+        clashApiSecret: clashApiSecret,
+      );
+      return;
+    }
+
+    // Ensure Windows system web proxy is turned off so it doesn't conflict with Wintun TUN
+    await _setWindowsProxy(enabled: false);
+
+    logStructured(
+      'Запуск ядра sing-box в режиме TUN (Wintun системный шлюз)',
+      tag: 'Core',
+      category: LogCategory.core,
+    );
+
+    await _startDesktopStandardTunnel(
+      binaryPath,
+      configFilePath,
+      isWindowsProxy: false,
+      isWindowsTun: true,
       clashApiPort: clashApiPort,
       clashApiSecret: clashApiSecret,
     );
@@ -1220,24 +1428,10 @@ class VpnService {
           category: LogCategory.network,
         );
         // Fallback to proxy mode
-        final cacheFilePath = await _resolveDesktopCacheFilePath();
-        final enableAdBlock = StorageService.getAdBlock();
-        final proxyConfig = prepareConfig(
-          rawConfig,
-          routingMode: routingMode,
-          enableTun: false,
-          cacheFilePath: cacheFilePath,
-          enableAdBlock: enableAdBlock,
-          clashApiController: clashApiPort != null ? '127.0.0.1:$clashApiPort' : null,
-          clashApiSecret: clashApiSecret,
-        );
-        final tempDir = await getTemporaryDirectory();
-        final configFile = File('${tempDir.path}${Platform.pathSeparator}linkpc_config.json');
-        await configFile.writeAsString(proxyConfig);
-        await _startDesktopStandardTunnel(
+        await _fallbackToDesktopProxy(
           binaryPath,
-          configFile.path,
-          isMacProxy: true,
+          rawConfig: rawConfig,
+          routingMode: routingMode,
           clashApiPort: clashApiPort,
           clashApiSecret: clashApiSecret,
         );
@@ -1356,6 +1550,8 @@ class VpnService {
     String binaryPath,
     String configFilePath, {
     bool isMacProxy = false,
+    bool isWindowsProxy = false,
+    bool isWindowsTun = false,
     int? clashApiPort,
     String? clashApiSecret,
   }) async {
@@ -1385,7 +1581,7 @@ class VpnService {
         },
       );
 
-      // Allow 700ms for sing-box to bind 127.0.0.1:2080
+      // Allow 700ms for sing-box to bind 127.0.0.1:2080 / Wintun
       await Future.delayed(const Duration(milliseconds: 700));
 
       if (processExited) {
@@ -1400,7 +1596,7 @@ class VpnService {
         return;
       }
 
-      if (Platform.isWindows) {
+      if (isWindowsProxy) {
         logStructured(
           'Применение системного прокси Windows',
           tag: 'Network',
@@ -1408,6 +1604,12 @@ class VpnService {
           fields: {'proxy': '127.0.0.1:2080'},
         );
         await _setWindowsProxy(enabled: true, proxy: '127.0.0.1:2080');
+      } else if (isWindowsTun) {
+        logStructured(
+          'Шлюз linkpc активен (Wintun TUN режим). Весь системный трафик защищен.',
+          tag: 'TUN',
+          category: LogCategory.network,
+        );
       } else if (isMacProxy) {
         logStructured(
           'Применение системного прокси macOS',
@@ -1418,11 +1620,13 @@ class VpnService {
         await _setMacOsProxy(enabled: true, host: '127.0.0.1', port: 2080);
       }
 
-      logStructured(
-        'Шлюз linkpc активен. Трафик защищен и перенаправлен.',
-        tag: 'Service',
-        category: LogCategory.service,
-      );
+      if (!isWindowsTun) {
+        logStructured(
+          'Шлюз linkpc активен. Трафик защищен и перенаправлен.',
+          tag: 'Service',
+          category: LogCategory.service,
+        );
+      }
       _setStatus(VpnStatus.connected);
       _startDesktopTelemetry(port: clashApiPort, secret: clashApiSecret);
     } catch (e) {
@@ -1625,7 +1829,7 @@ class VpnService {
           : Duration.zero;
       _currentTraffic = _currentTraffic.copyWith(sessionDuration: duration);
       _trafficController.add(_currentTraffic);
-      _syncMacOsTray();
+      _syncDesktopTray();
     });
 
     if (port == null || port <= 0) return;

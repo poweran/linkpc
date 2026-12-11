@@ -1089,8 +1089,12 @@ class UpdateService {
     final currentExe = Platform.resolvedExecutable;
     final installDir = File(currentExe).parent.path;
     final writable = await _isDirectoryWritable(installDir);
-
-    await VpnService.stopTunnel();
+    final shouldRestoreTunnel =
+        VpnService.status.isConnected || VpnService.status.isBusy;
+    _restoreTunnelAfterInstallCancel = shouldRestoreTunnel;
+    if (shouldRestoreTunnel) {
+      await VpnService.stopTunnel();
+    }
 
     final scriptPath = '${tempDir.path}\\apply_update.ps1';
     final copyTarget = _escapePsSingleQuote(installDir);
@@ -1108,8 +1112,16 @@ try {
     Where-Object { \$_.Path -and \$_.Path.StartsWith('$dirEscaped', [System.StringComparison]::OrdinalIgnoreCase) } |
     Stop-Process -Force -ErrorAction SilentlyContinue
 } catch {}
-Start-Sleep -Milliseconds 200
-Copy-Item -Path '$copySource' -Destination '$copyTarget' -Recurse -Force
+Start-Sleep -Milliseconds 300
+for (\$attempt = 1; \$attempt -le 4; \$attempt++) {
+  try {
+    Copy-Item -Path '$copySource' -Destination '$copyTarget' -Recurse -Force
+    break
+  } catch {
+    if (\$attempt -ge 4) { throw }
+    Start-Sleep -Milliseconds 500
+  }
+}
 Start-Process -FilePath '$exeEscaped' -WorkingDirectory '$dirEscaped'
 try { Remove-Item -Path '$tempEscaped' -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 ''';
@@ -1147,6 +1159,7 @@ try { Remove-Item -Path '$tempEscaped' -Recurse -Force -ErrorAction SilentlyCont
       );
     }
 
+    _restoreTunnelAfterInstallCancel = false;
     VpnService.logStructured(
       'Перезапуск Windows клиента для завершения обновления',
       tag: 'Update',

@@ -23,15 +23,28 @@ class LinkpcHttpOverrides extends HttpOverrides {
   }
 }
 
-void main() async {
+void main(List<String> args) async {
   HttpOverrides.global = LinkpcHttpOverrides();
   WidgetsFlutterBinding.ensureInitialized();
 
   // Initialize persistence & VPN service
   await StorageService.init();
   await LogService.init();
+  VpnService.onExternalDeepLink = _handleIncomingUri;
+  if (args.contains('--tun-connect')) {
+    VpnService.markPendingAutoConnect();
+  }
   VpnService.init();
   UpdateService.init();
+
+  for (final arg in args) {
+    if (arg.startsWith('linkpc://')) {
+      final uri = Uri.tryParse(arg);
+      if (uri != null) {
+        _handleIncomingUri(uri);
+      }
+    }
+  }
 
   // Ensure system proxy is reverted when application exits
   if (!Platform.isWindows && !Platform.isAndroid && !Platform.isIOS) {

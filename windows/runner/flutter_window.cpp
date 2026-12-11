@@ -1,8 +1,121 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+#include <tlhelp32.h>
+#include <wininet.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cwchar>
 #include <optional>
+#include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+#include "utils.h"
+
+namespace {
+
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kWmTrayIcon = WM_APP + 1;
+
+constexpr UINT kMenuToggleId = 1001;
+constexpr UINT kMenuReconnectId = 1002;
+constexpr UINT kMenuOpenId = 1003;
+constexpr UINT kMenuQuitId = 1004;
+
+bool TryGetString(const flutter::EncodableMap& map,
+                  const char* key,
+                  std::string* out) {
+  auto it = map.find(flutter::EncodableValue(key));
+  if (it == map.end()) return false;
+  if (const auto* val = std::get_if<std::string>(&it->second)) {
+    *out = *val;
+    return true;
+  }
+  return false;
+}
+
+bool TryGetInt64(const flutter::EncodableMap& map,
+                 const char* key,
+                 int64_t* out) {
+  auto it = map.find(flutter::EncodableValue(key));
+  if (it == map.end()) return false;
+  if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+    *out = *v64;
+    return true;
+  }
+  if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+    *out = static_cast<int64_t>(*v32);
+    return true;
+  }
+  return false;
+}
+
+std::wstring GetExecutableDirectory() {
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) return L"";
+  std::wstring path(exe_path, len);
+  size_t sep = path.find_last_of(L"\\/");
+  if (sep == std::wstring::npos) return L"";
+  return path.substr(0, sep);
+}
+
+void DisableWindowsProxyRegistry() {
+  HKEY key = nullptr;
+  if (::RegOpenKeyExW(
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+          0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+    DWORD disabled = 0;
+    ::RegSetValueExW(key, L"ProxyEnable", 0, REG_DWORD,
+                     reinterpret_cast<const BYTE*>(&disabled),
+                     sizeof(disabled));
+    ::RegCloseKey(key);
+  }
+  ::InternetSetOptionW(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+  ::InternetSetOptionW(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+}
+
+void TerminateBundledSingBox() {
+  std::wstring exe_dir = GetExecutableDirectory();
+  HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return;
+
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  if (::Process32FirstW(snapshot, &entry)) {
+    do {
+      if (_wcsicmp(entry.szExeFile, L"sing-box.exe") == 0) {
+        HANDLE proc = ::OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+            entry.th32ProcessID);
+        if (proc != nullptr) {
+          bool should_terminate = exe_dir.empty();
+          if (!should_terminate) {
+            wchar_t proc_path[MAX_PATH] = {};
+            DWORD path_len = MAX_PATH;
+            if (::QueryFullProcessImageNameW(proc, 0, proc_path, &path_len)) {
+              std::wstring full(proc_path, path_len);
+              if (full.size() >= exe_dir.size() &&
+                  _wcsnicmp(full.c_str(), exe_dir.c_str(), exe_dir.size()) == 0) {
+                should_terminate = true;
+              }
+            }
+          }
+          if (should_terminate) {
+            ::TerminateProcess(proc, 0);
+          }
+          ::CloseHandle(proc);
+        }
+      }
+    } while (::Process32NextW(snapshot, &entry));
+  }
+  ::CloseHandle(snapshot);
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -16,30 +129,33 @@ bool FlutterWindow::OnCreate() {
 
   RECT frame = GetClientArea();
 
-  // The size here must match the window dimensions to avoid unnecessary surface
-  // creation / destruction in the startup path.
   flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project_);
-  // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  SetupWindowsChannel();
+  SetupTrayIcon();
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
 
-  // Flutter can complete the first frame before the "show window" callback is
-  // registered. The following call ensures a frame is pending to ensure the
-  // window is shown. It is a no-op if the first frame hasn't completed yet.
   flutter_controller_->ForceRedraw();
 
   return true;
 }
 
 void FlutterWindow::OnDestroy() {
+  if (IsTunnelActive()) {
+    CleanupTunnelArtifacts();
+  }
+  RemoveTrayIcon();
+  windows_channel_.reset();
+
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -47,11 +163,257 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::SetupWindowsChannel() {
+  windows_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "net.linkpc.client/windows",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  windows_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        const std::string& method = call.method_name();
+        if (method == "isElevated") {
+          result->Success(flutter::EncodableValue(IsProcessElevated()));
+          return;
+        }
+        if (method == "relaunchElevated") {
+          result->Success(flutter::EncodableValue(RelaunchElevated()));
+          return;
+        }
+        if (method == "showWindow") {
+          RestoreAndFocus();
+          result->Success();
+          return;
+        }
+        if (method == "updateTrayState") {
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            TryGetString(*map, "status", &current_status_);
+            TryGetString(*map, "routingMode", &current_routing_mode_);
+            TryGetString(*map, "desktopMode", &current_desktop_mode_);
+            TryGetInt64(*map, "downSpeed", &current_down_speed_);
+            TryGetInt64(*map, "upSpeed", &current_up_speed_);
+            TryGetInt64(*map, "totalBytes", &current_total_bytes_);
+            UpdateTrayTooltip();
+          }
+          result->Success();
+          return;
+        }
+        result->NotImplemented();
+      });
+}
+
+void FlutterWindow::SetupTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+
+  taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+
+  tray_data_ = {};
+  tray_data_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_data_.hWnd = hwnd;
+  tray_data_.uID = kTrayIconId;
+  tray_data_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  tray_data_.uCallbackMessage = kWmTrayIcon;
+  tray_data_.hIcon =
+      ::LoadIconW(::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+  wcscpy_s(tray_data_.szTip, L"linkpc");
+
+  tray_added_ = ::Shell_NotifyIconW(NIM_ADD, &tray_data_) == TRUE;
+  UpdateTrayTooltip();
+}
+
+void FlutterWindow::UpdateTrayTooltip() {
+  if (!tray_added_) return;
+  std::wstring tip = BuildStatusLabel();
+  if (current_status_ == "connected") {
+    tip += L"\n↓ " + FormatSpeed(current_down_speed_) + L"  ↑ " +
+           FormatSpeed(current_up_speed_);
+  }
+  if (tip.size() >= 127) {
+    tip.resize(126);
+  }
+  wcscpy_s(tray_data_.szTip, tip.c_str());
+  tray_data_.uFlags = NIF_TIP;
+  ::Shell_NotifyIconW(NIM_MODIFY, &tray_data_);
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_added_) return;
+  ::Shell_NotifyIconW(NIM_DELETE, &tray_data_);
+  tray_added_ = false;
+}
+
+void FlutterWindow::ShowTrayMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+
+  HMENU menu = ::CreatePopupMenu();
+  if (!menu) return;
+
+  std::wstring status_label = BuildStatusLabel();
+  ::AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0,
+                status_label.c_str());
+
+  if (current_status_ == "connected") {
+    std::wstring traffic_line = L"↓ " + FormatSpeed(current_down_speed_) +
+                                L"  ↑ " + FormatSpeed(current_up_speed_) +
+                                L" • " + FormatBytes(current_total_bytes_);
+    ::AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0,
+                  traffic_line.c_str());
+  }
+
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+  if (current_status_ == "connected") {
+    ::AppendMenuW(menu, MF_STRING, kMenuToggleId, L"Отключить");
+    ::AppendMenuW(menu, MF_STRING, kMenuReconnectId, L"Переподключить");
+  } else if (current_status_ == "connecting" ||
+             current_status_ == "disconnecting") {
+    ::AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, kMenuToggleId,
+                  L"Ожидание...");
+  } else {
+    ::AppendMenuW(menu, MF_STRING, kMenuToggleId, L"Подключить");
+  }
+
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(menu, MF_STRING, kMenuOpenId, L"Открыть linkpc");
+  ::AppendMenuW(menu, MF_STRING, kMenuQuitId, L"Выход");
+
+  POINT pt{};
+  ::GetCursorPos(&pt);
+  ::SetForegroundWindow(hwnd);
+  UINT cmd = ::TrackPopupMenu(
+      menu, TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd,
+      nullptr);
+  ::PostMessageW(hwnd, WM_NULL, 0, 0);
+  ::DestroyMenu(menu);
+
+  switch (cmd) {
+    case kMenuToggleId:
+      if (windows_channel_) {
+        const std::string action =
+            IsTunnelActive() ? "disconnect" : "connect";
+        windows_channel_->InvokeMethod(
+            "trayAction", std::make_unique<flutter::EncodableValue>(action));
+      }
+      break;
+    case kMenuReconnectId:
+      if (windows_channel_) {
+        windows_channel_->InvokeMethod(
+            "trayAction",
+            std::make_unique<flutter::EncodableValue>(std::string("reconnect")));
+      }
+      break;
+    case kMenuOpenId:
+      RestoreAndFocus();
+      break;
+    case kMenuQuitId:
+      if (windows_channel_) {
+        windows_channel_->InvokeMethod(
+            "trayAction",
+            std::make_unique<flutter::EncodableValue>(std::string("quit")));
+      } else {
+        CleanupTunnelArtifacts();
+        Destroy();
+      }
+      break;
+  }
+}
+
+bool FlutterWindow::IsTunnelActive() const {
+  return current_status_ == "connected" || current_status_ == "connecting" ||
+         current_status_ == "disconnecting";
+}
+
+bool FlutterWindow::IsProcessElevated() const {
+  BOOL is_admin = FALSE;
+  SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+  PSID admin_group = nullptr;
+  if (::AllocateAndInitializeSid(&nt_authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0,
+                                 &admin_group)) {
+    ::CheckTokenMembership(nullptr, admin_group, &is_admin);
+    ::FreeSid(admin_group);
+  }
+  return is_admin == TRUE;
+}
+
+bool FlutterWindow::RelaunchElevated() {
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) return false;
+
+  std::wstring work_dir = GetExecutableDirectory();
+  HINSTANCE res = ::ShellExecuteW(
+      GetHandle(), L"runas", exe_path, L"--tun-connect",
+      work_dir.empty() ? nullptr : work_dir.c_str(), SW_SHOWNORMAL);
+  return reinterpret_cast<INT_PTR>(res) > 32;
+}
+
+void FlutterWindow::CleanupTunnelArtifacts() {
+  DisableWindowsProxyRegistry();
+  TerminateBundledSingBox();
+}
+
+std::wstring FlutterWindow::BuildStatusLabel() const {
+  if (current_status_ == "connected") {
+    std::wstring mode = current_desktop_mode_ == "tun" ? L"TUN" : L"Прокси";
+    std::wstring route =
+        current_routing_mode_ == "smart_ru_direct" ? L"Умный" : L"Полный";
+    return L"linkpc • Активен (" + mode + L" · " + route + L")";
+  }
+  if (current_status_ == "connecting") {
+    return L"linkpc • Подключение...";
+  }
+  if (current_status_ == "disconnecting") {
+    return L"linkpc • Отключение...";
+  }
+  if (current_status_ == "error") {
+    return L"linkpc • Ошибка шлюза";
+  }
+  return L"linkpc • Отключено";
+}
+
+std::wstring FlutterWindow::FormatSpeed(int64_t bytes_per_sec) const {
+  if (bytes_per_sec <= 0) return L"0.0 Кбит/с";
+  double bits_per_sec = static_cast<double>(bytes_per_sec) * 8.0;
+  wchar_t buf[64] = {};
+  if (bits_per_sec < 1000000.0) {
+    swprintf_s(buf, L"%.1f Кбит/с", bits_per_sec / 1000.0);
+  } else if (bits_per_sec < 1000000000.0) {
+    swprintf_s(buf, L"%.1f Мбит/с", bits_per_sec / 1000000.0);
+  } else {
+    swprintf_s(buf, L"%.1f Гбит/с", bits_per_sec / 1000000000.0);
+  }
+  return std::wstring(buf);
+}
+
+std::wstring FlutterWindow::FormatBytes(int64_t bytes) const {
+  if (bytes <= 0) return L"0 B";
+  const wchar_t* units[] = {L"B", L"KB", L"MB", L"GB", L"TB"};
+  double val = static_cast<double>(bytes);
+  int idx = 0;
+  while (val >= 1024.0 && idx < 4) {
+    val /= 1024.0;
+    ++idx;
+  }
+  wchar_t buf[64] = {};
+  if (idx == 0) {
+    swprintf_s(buf, L"%lld B", static_cast<long long>(bytes));
+  } else {
+    swprintf_s(buf, L"%.1f %ls", val, units[idx]);
+  }
+  return std::wstring(buf);
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
@@ -61,10 +423,57 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    SetupTrayIcon();
+    return 0;
+  }
+
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
+
+    case WM_CLOSE:
+      if (IsTunnelActive()) {
+        Hide();
+        return 0;
+      }
+      Destroy();
+      return 0;
+
+    case WM_QUERYENDSESSION:
+      return TRUE;
+
+    case WM_ENDSESSION:
+      if (wparam == TRUE) {
+        CleanupTunnelArtifacts();
+        RemoveTrayIcon();
+      }
+      return 0;
+
+    case kWmTrayIcon:
+      if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+        RestoreAndFocus();
+      } else if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+        ShowTrayMenu();
+      }
+      return 0;
+
+    case WM_COPYDATA: {
+      const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+      if (cds != nullptr && cds->dwData == kCopyDataDeepLink) {
+        if (cds->cbData > 0 && cds->lpData != nullptr && windows_channel_) {
+          std::string uri(static_cast<const char*>(cds->lpData), cds->cbData);
+          windows_channel_->InvokeMethod(
+              "onDeepLink", std::make_unique<flutter::EncodableValue>(uri));
+        }
+        RestoreAndFocus();
+        return TRUE;
+      }
+      break;
+    }
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
