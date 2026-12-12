@@ -366,6 +366,31 @@ void main() {
             (r['ip_cidr'] as List).contains('8.8.8.8/32')),
         isTrue,
       );
+      expect(prepared['dns']['final'], 'dns-remote');
+    });
+
+    test('sets dns.final to dns-remote when raw config omits it or sets dns-direct', () {
+      final raw = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'https', 'server': '1.1.1.1', 'path': '/dns-query'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '8.8.8.8'},
+          ],
+          'final': 'dns-direct',
+          'rules': [],
+        },
+        'outbounds': [
+          {'tag': 'proxy', 'type': 'vless'},
+          {'tag': 'direct', 'type': 'direct'},
+        ],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeAll),
+      ) as Map<String, dynamic>;
+
+      expect(prepared['dns']['final'], 'dns-remote');
     });
   });
 }

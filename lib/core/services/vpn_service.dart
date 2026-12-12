@@ -79,6 +79,9 @@ class VpnService {
     } else if (Platform.isMacOS || Platform.isWindows) {
       _activeDesktopTrayChannel?.setMethodCallHandler(_handleDesktopTrayMethodCall);
       _syncDesktopTray(force: true);
+      if (Platform.isMacOS) {
+        unawaited(_restoreStaleMacOsTunDnsIfIdle());
+      }
     }
   }
 
@@ -653,31 +656,56 @@ class VpnService {
           }
         }
       }
+      String? remoteDnsTag;
       for (final srv in dnsServers) {
-        if (srv is Map && srv['tag'] == 'dns-remote') {
-          var server = srv['server']?.toString() ?? '';
-          if ((srv['type'] == 'udp' || srv['type'] == 'tcp') &&
-              (server == '1.1.1.1' || server == '1.0.0.1')) {
-            server = enableAdBlock ? '1.1.1.1' : '1.0.0.1';
-            srv['server'] = server;
+        if (srv is Map) {
+          final tag = srv['tag']?.toString();
+          final detour = srv['detour']?.toString();
+          if (tag == 'dns-remote') {
+            remoteDnsTag = 'dns-remote';
+          } else if (remoteDnsTag == null &&
+              tag != null &&
+              tag.isNotEmpty &&
+              detour != null &&
+              detour.isNotEmpty &&
+              detour != 'direct') {
+            remoteDnsTag = tag;
           }
-          final isIp = InternetAddress.tryParse(server) != null;
-          if (srv['type'] == 'https') {
-            if (!isIp) {
-              if (directDnsTag != null) {
-                srv['domain_resolver'] ??= directDnsTag;
-              } else {
+          if (tag == 'dns-remote') {
+            var server = srv['server']?.toString() ?? '';
+            if ((srv['type'] == 'udp' || srv['type'] == 'tcp') &&
+                (server == '1.1.1.1' || server == '1.0.0.1')) {
+              server = enableAdBlock ? '1.1.1.1' : '1.0.0.1';
+              srv['server'] = server;
+            }
+            final isIp = InternetAddress.tryParse(server) != null;
+            if (srv['type'] == 'https') {
+              if (!isIp) {
+                if (directDnsTag != null) {
+                  srv['domain_resolver'] ??= directDnsTag;
+                } else {
+                  srv['type'] = 'tcp';
+                  srv.remove('path');
+                }
+              }
+            } else if (srv['type'] == 'udp' && _tcpCapableResolvers.contains(server)) {
+              final usesMux = detour != null && muxOutboundTags.contains(detour);
+              if (!usesMux) {
                 srv['type'] = 'tcp';
-                srv.remove('path');
               }
             }
-          } else if (srv['type'] == 'udp' && _tcpCapableResolvers.contains(server)) {
-            final detour = srv['detour']?.toString();
-            final usesMux = detour != null && muxOutboundTags.contains(detour);
-            if (!usesMux) {
-              srv['type'] = 'tcp';
-            }
           }
+        }
+      }
+      if (remoteDnsTag != null) {
+        final currentFinal = dns['final']?.toString();
+        if (routingMode == AppConstants.routeModeAll ||
+            currentFinal == null ||
+            currentFinal.isEmpty ||
+            currentFinal == directDnsTag ||
+            currentFinal == 'dns-direct' ||
+            currentFinal == 'local') {
+          dns['final'] = remoteDnsTag;
         }
       }
       if (routingMode == AppConstants.routeModeSmart && directDnsTag != null) {
@@ -1536,6 +1564,8 @@ class VpnService {
 
       // Ensure standard macOS web proxy is turned off so it doesn't conflict with TUN routing
       await _setMacOsProxy(enabled: false);
+      // Point macOS system DNS to the TUN gateway so mDNSResponder cannot leak ISP DNS via en0
+      await _setMacOsTunDns(enabled: true);
 
       logStructured(
         'Шлюз linkpc активен (TUN режим). Весь системный трафик защищен.',
@@ -1570,7 +1600,7 @@ class VpnService {
     final qSource = _shellSingleQuote(sourceBinary);
     final qHelper = _shellSingleQuote(helperBinary);
     final qSudoersEntry = _shellSingleQuote(
-      'ALL ALL=(ALL) NOPASSWD: $helperBinary, /usr/bin/pkill',
+      'ALL ALL=(ALL) NOPASSWD: $helperBinary, /usr/bin/pkill, /usr/sbin/networksetup, /usr/bin/killall -HUP mDNSResponder',
     );
     final cmd = 'mkdir -p /usr/local/bin /etc/sudoers.d && '
         'rm -f $qHelper && '
@@ -1732,6 +1762,7 @@ class VpnService {
     } else if (Platform.isMacOS) {
       await _terminateMacOsSingBoxProcesses();
       await _setMacOsProxy(enabled: false);
+      await _setMacOsTunDns(enabled: false);
     }
 
     if (_desktopProcess != null) {
@@ -1854,6 +1885,184 @@ class VpnService {
       logStructured(
         'Ошибка изменения настроек прокси macOS',
         level: LogLevel.error,
+        tag: 'Network',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
+    }
+  }
+
+  static const String _macOsTunDnsAddress = '172.19.0.2';
+  static const String _macOsDnsBackupFileName = 'linkpc_macos_dns_backup.json';
+
+  static Future<File?> _resolveMacOsDnsBackupFile() async {
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      return File('${supportDir.path}${Platform.pathSeparator}$_macOsDnsBackupFileName');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> _restoreStaleMacOsTunDnsIfIdle() async {
+    if (!Platform.isMacOS || _currentStatus != VpnStatus.disconnected) return;
+    final backupFile = await _resolveMacOsDnsBackupFile();
+    if (backupFile != null && backupFile.existsSync()) {
+      await _setMacOsTunDns(enabled: false);
+    }
+  }
+
+  static Future<ProcessResult> _runMacOsNetworkSetup(List<String> args) async {
+    final res = await Process.run('networksetup', args);
+    if (res.exitCode == 0) return res;
+    try {
+      return await Process.run('sudo', ['-n', '/usr/sbin/networksetup', ...args]);
+    } catch (_) {
+      return res;
+    }
+  }
+
+  static Future<void> _flushMacOsDnsCache() async {
+    try {
+      await Process.run('dscacheutil', ['-flushcache']);
+    } catch (_) {}
+    try {
+      await Process.run('sudo', ['-n', '/usr/bin/killall', '-HUP', 'mDNSResponder']);
+    } catch (_) {}
+  }
+
+  static List<String> _parseMacOsDnsOutput(String output) {
+    final trimmed = output.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase().contains("aren't any")) {
+      return const ['Empty'];
+    }
+    final servers = trimmed
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty && line != _macOsTunDnsAddress)
+        .toList();
+    return servers.isEmpty ? const ['Empty'] : servers;
+  }
+
+  /// Overrides or restores macOS system DNS servers for active interfaces during TUN mode.
+  static Future<void> _setMacOsTunDns({required bool enabled}) async {
+    try {
+      final netRes = await Process.run('networksetup', ['-listnetworkserviceorder']);
+      final services = _parseMacNetworkServices(netRes.stdout.toString());
+      final backupFile = await _resolveMacOsDnsBackupFile();
+
+      if (enabled) {
+        final Map<String, List<String>> backup = {};
+        if (backupFile != null && backupFile.existsSync()) {
+          try {
+            final decoded = json.decode(await backupFile.readAsString());
+            if (decoded is Map) {
+              decoded.forEach((k, v) {
+                if (v is List) {
+                  backup[k.toString()] = v.map((e) => e.toString()).toList();
+                }
+              });
+            }
+          } catch (_) {}
+        }
+
+        for (final service in services) {
+          if (!backup.containsKey(service)) {
+            final cur = await Process.run('networksetup', ['-getdnsservers', service]);
+            backup[service] = _parseMacOsDnsOutput(cur.stdout.toString());
+          }
+        }
+
+        if (backupFile != null) {
+          try {
+            if (!backupFile.parent.existsSync()) {
+              await backupFile.parent.create(recursive: true);
+            }
+            await backupFile.writeAsString(json.encode(backup));
+          } catch (_) {}
+        }
+
+        bool anyUpdated = false;
+        for (final service in services) {
+          final res = await _runMacOsNetworkSetup(
+            ['-setdnsservers', service, _macOsTunDnsAddress],
+          );
+          if (res.exitCode == 0) {
+            anyUpdated = true;
+          } else {
+            logStructured(
+              'Не удалось переключить системный DNS macOS на TUN',
+              level: LogLevel.warn,
+              tag: 'Network',
+              category: LogCategory.network,
+              fields: {'service': service, 'stderr': res.stderr.toString().trim()},
+            );
+          }
+        }
+        if (anyUpdated) {
+          await _flushMacOsDnsCache();
+          logStructured(
+            'Системный DNS macOS перенаправлен в TUN',
+            tag: 'Network',
+            category: LogCategory.network,
+            fields: {'dns': _macOsTunDnsAddress, 'services': services.join(', ')},
+          );
+        }
+      } else {
+        final Map<String, List<String>> backup = {};
+        final hasBackup = backupFile != null && backupFile.existsSync();
+        if (hasBackup) {
+          try {
+            final decoded = json.decode(await backupFile.readAsString());
+            if (decoded is Map) {
+              decoded.forEach((k, v) {
+                if (v is List) {
+                  backup[k.toString()] = v.map((e) => e.toString()).toList();
+                }
+              });
+            }
+          } catch (_) {}
+        }
+
+        bool anyRestored = false;
+        for (final entry in backup.entries) {
+          final dnsArgs = entry.value.isEmpty ? const ['Empty'] : entry.value;
+          final res = await _runMacOsNetworkSetup(['-setdnsservers', entry.key, ...dnsArgs]);
+          if (res.exitCode == 0) {
+            anyRestored = true;
+          }
+        }
+
+        for (final service in services) {
+          if (backup.containsKey(service)) continue;
+          final cur = await Process.run('networksetup', ['-getdnsservers', service]);
+          if (cur.stdout.toString().contains(_macOsTunDnsAddress)) {
+            final res = await _runMacOsNetworkSetup(['-setdnsservers', service, 'Empty']);
+            if (res.exitCode == 0) {
+              anyRestored = true;
+            }
+          }
+        }
+
+        if (hasBackup) {
+          try {
+            await backupFile.delete();
+          } catch (_) {}
+        }
+
+        if (anyRestored) {
+          await _flushMacOsDnsCache();
+          logStructured(
+            'Системный DNS macOS восстановлен',
+            tag: 'Network',
+            category: LogCategory.network,
+          );
+        }
+      }
+    } catch (e) {
+      logStructured(
+        'Ошибка изменения системного DNS macOS',
+        level: LogLevel.warn,
         tag: 'Network',
         category: LogCategory.network,
         fields: {'error': e.toString()},

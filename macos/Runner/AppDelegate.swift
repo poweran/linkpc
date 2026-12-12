@@ -103,6 +103,83 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     userTask.arguments = ["-f", bundledSingBox]
     try? userTask.run()
     userTask.waitUntilExit()
+
+    restoreTunDnsIfNeeded()
+  }
+
+  private func restoreTunDnsIfNeeded() {
+    let supportBase = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    let bundleId = Bundle.main.bundleIdentifier ?? "net.linkpc.client"
+    let backupUrl = supportBase?
+      .appendingPathComponent(bundleId, isDirectory: true)
+      .appendingPathComponent("linkpc_macos_dns_backup.json")
+
+    var restoredAny = false
+    if let url = backupUrl,
+       let data = try? Data(contentsOf: url),
+       let jsonObj = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] {
+      for (service, servers) in jsonObj {
+        let args = ["-setdnsservers", service] + (servers.isEmpty ? ["Empty"] : servers)
+        if runNetworkSetup(args) {
+          restoredAny = true
+        }
+      }
+      try? FileManager.default.removeItem(at: url)
+    } else {
+      for service in ["Wi-Fi", "Ethernet"] {
+        let out = runCommandOutput("/usr/sbin/networksetup", ["-getdnsservers", service])
+        if out.contains("172.19.0.2") && runNetworkSetup(["-setdnsservers", service, "Empty"]) {
+          restoredAny = true
+        }
+      }
+    }
+
+    if restoredAny {
+      let flushTask = Process()
+      flushTask.launchPath = "/usr/bin/dscacheutil"
+      flushTask.arguments = ["-flushcache"]
+      try? flushTask.run()
+      flushTask.waitUntilExit()
+    }
+  }
+
+  @discardableResult
+  private func runNetworkSetup(_ args: [String]) -> Bool {
+    let task = Process()
+    task.launchPath = "/usr/sbin/networksetup"
+    task.arguments = args
+    do {
+      try task.run()
+      task.waitUntilExit()
+      if task.terminationStatus == 0 { return true }
+    } catch {}
+
+    let sudoTask = Process()
+    sudoTask.launchPath = "/usr/bin/sudo"
+    sudoTask.arguments = ["-n", "/usr/sbin/networksetup"] + args
+    do {
+      try sudoTask.run()
+      sudoTask.waitUntilExit()
+      return sudoTask.terminationStatus == 0
+    } catch {
+      return false
+    }
+  }
+
+  private func runCommandOutput(_ launchPath: String, _ args: [String]) -> String {
+    let task = Process()
+    let pipe = Pipe()
+    task.launchPath = launchPath
+    task.arguments = args
+    task.standardOutput = pipe
+    do {
+      try task.run()
+      task.waitUntilExit()
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      return String(data: data, encoding: .utf8) ?? ""
+    } catch {
+      return ""
+    }
   }
 
   private func setupStatusBar() {
