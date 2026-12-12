@@ -1281,6 +1281,8 @@ class VpnService {
     int? clashApiPort,
     String? clashApiSecret,
   }) async {
+    await StorageService.setDesktopMode(AppConstants.desktopModeProxy);
+    _syncDesktopTray(force: true);
     final cacheFilePath = await _resolveDesktopCacheFilePath();
     final enableAdBlock = StorageService.getAdBlock();
     final proxyConfig = prepareConfig(
@@ -1500,21 +1502,39 @@ class VpnService {
     }
   }
 
+  static String _shellSingleQuote(String value) =>
+      "'${value.replaceAll("'", "'\\''")}'";
+
+  static String _escapeAppleScriptString(String value) =>
+      value.replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+
+  /// Builds a valid AppleScript `do shell script` command that installs and authorizes the macOS TUN helper.
+  static String buildMacOsTunSetupAppleScript(
+    String sourceBinary, {
+    String helperBinary = AppConstants.macOsHelperBinary,
+  }) {
+    final qSource = _shellSingleQuote(sourceBinary);
+    final qHelper = _shellSingleQuote(helperBinary);
+    final qSudoersEntry = _shellSingleQuote(
+      'ALL ALL=(ALL) NOPASSWD: $helperBinary, /usr/bin/pkill',
+    );
+    final cmd = 'mkdir -p /usr/local/bin /etc/sudoers.d && '
+        'rm -f $qHelper && '
+        'cp -f $qSource $qHelper && '
+        'chown root:wheel $qHelper && '
+        'chmod 755 $qHelper && '
+        '(xattr -c $qHelper 2>/dev/null || true) && '
+        "printf '%s\\n' $qSudoersEntry > /etc/sudoers.d/linkpc && "
+        'chown root:wheel /etc/sudoers.d/linkpc && '
+        'chmod 0440 /etc/sudoers.d/linkpc';
+    return 'do shell script "${_escapeAppleScriptString(cmd)}" with administrator privileges';
+  }
+
   /// Authorizes sing-box to run with root permissions for TUN mode via macOS osascript
   static Future<bool> _setupMacOsTunHelper(String sourceBinary) async {
     try {
-      const helper = AppConstants.macOsHelperBinary;
-      final cmd = 'mkdir -p /usr/local/bin /etc/sudoers.d && '
-          'cp -f "$sourceBinary" "$helper" && '
-          'chmod 755 "$helper" && '
-          '(xattr -c "$helper" 2>/dev/null || true) && '
-          'printf "ALL ALL=(ALL) NOPASSWD: $helper, /usr/bin/pkill\\n" > /etc/sudoers.d/linkpc && '
-          'chmod 0440 /etc/sudoers.d/linkpc';
-
-      final res = await Process.run('osascript', [
-        '-e',
-        'do shell script "$cmd" with administrator privileges',
-      ]);
+      final script = buildMacOsTunSetupAppleScript(sourceBinary);
+      final res = await Process.run('osascript', ['-e', script]);
 
       if (res.exitCode == 0) {
         logStructured(

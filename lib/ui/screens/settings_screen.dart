@@ -57,15 +57,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (cachedConfig == null || cachedConfig.isEmpty) return;
 
     _isApplyingTunnelSettings = true;
+    final requestedDesktopMode = _desktopMode;
     try {
       await VpnService.stopTunnel();
       await Future.delayed(const Duration(milliseconds: 500));
       await VpnService.startTunnel(cachedConfig, routingMode: _routingMode);
+      final actualDesktopMode = StorageService.getDesktopMode();
       if (mounted) {
+        if (actualDesktopMode != _desktopMode) {
+          setState(() => _desktopMode = actualDesktopMode);
+        }
+        final fellBackToProxy =
+            requestedDesktopMode == AppConstants.desktopModeTun &&
+            actualDesktopMode == AppConstants.desktopModeProxy;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Настройки применены, туннель перезапущен'),
-            duration: Duration(seconds: 2),
+          SnackBar(
+            content: Text(
+              fellBackToProxy
+                  ? 'Права администратора не получены, активен режим системного прокси'
+                  : 'Настройки применены, туннель перезапущен',
+            ),
+            duration: Duration(seconds: fellBackToProxy ? 3 : 2),
           ),
         );
       }
@@ -89,7 +101,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _setDesktopMode(String mode) async {
-    if (_desktopMode == mode) return;
+    if (_desktopMode == mode || _isApplyingTunnelSettings) return;
     setState(() => _desktopMode = mode);
     await StorageService.setDesktopMode(mode);
     await _reapplyTunnelIfRunning();

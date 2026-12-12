@@ -298,5 +298,22 @@ void main() {
       expect(tun['endpoint_independent_nat'], true);
       expect(tun['address'], ['172.19.0.1/30']);
     });
+
+    test('builds valid AppleScript without unescaped quotes for macOS TUN setup', () {
+      final script = VpnService.buildMacOsTunSetupAppleScript(
+        "/Users/test user/O'Brien/linkpc.app/Contents/MacOS/sing-box",
+      );
+
+      expect(script.startsWith('do shell script "'), isTrue);
+      expect(script.endsWith('" with administrator privileges'), isTrue);
+
+      final inner = script.substring(
+        'do shell script "'.length,
+        script.length - '" with administrator privileges'.length,
+      );
+      expect(RegExp(r'(?<!\\)"').hasMatch(inner), isFalse);
+      expect(inner.contains(r"printf '%s\\n'"), isTrue);
+      expect(inner.contains('/etc/sudoers.d/linkpc'), isTrue);
+    });
   });
 }
