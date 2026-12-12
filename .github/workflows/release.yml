@@ -144,7 +144,7 @@ jobs:
             echo "$CHANGED"
 
             HAS_ANDROID=$(echo "$CHANGED" | grep -q '^android/' && echo "true" || echo "false")
-            HAS_WINDOWS=$(echo "$CHANGED" | grep -q '^windows/' && echo "true" || echo "false")
+            HAS_WINDOWS=$( (echo "$CHANGED" | grep -q '^windows/' || git diff -U0 "${PREV_TAG:-HEAD~1}" HEAD -- .github/workflows/ | grep -q 'Ensure unzip is available') && echo "true" || echo "false")
             HAS_MACOS=$(echo "$CHANGED" | grep -q '^macos/' && echo "true" || echo "false")
             HAS_IOS=$(echo "$CHANGED" | grep -q '^ios/' && echo "true" || echo "false")
             HAS_LINUX=$(echo "$CHANGED" | grep -q '^linux/' && echo "true" || echo "false")
@@ -200,6 +200,39 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Ensure unzip is available
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            if [ -x "/c/Program Files/Git/usr/bin/unzip.exe" ]; then
+              echo 'C:\Program Files\Git\usr\bin' >> "$GITHUB_PATH"
+            elif command -v choco >/dev/null 2>&1 && choco install unzip -y --no-progress; then
+              true
+            else
+              SHIM_DIR="$RUNNER_TEMP/unzip-shim"
+              mkdir -p "$SHIM_DIR"
+              printf '%s\n' \
+                '#!/bin/bash' \
+                'archive=""' \
+                'dest="."' \
+                'while [ $# -gt 0 ]; do' \
+                '  case "$1" in' \
+                '    -d) dest="$2"; shift 2 ;;' \
+                '    -q|-o) shift ;;' \
+                '    *) archive="$1"; shift ;;' \
+                '  esac' \
+                'done' \
+                'mkdir -p "$dest"' \
+                'if [ -x "/c/Program Files/7-Zip/7z.exe" ]; then' \
+                '  "/c/Program Files/7-Zip/7z.exe" x -y -o"$dest" "$archive" >/dev/null' \
+                'else' \
+                '  tar -xf "$archive" -C "$dest"' \
+                'fi' > "$SHIM_DIR/unzip"
+              chmod +x "$SHIM_DIR/unzip"
+              (cygpath -w "$SHIM_DIR" 2>/dev/null || echo "$SHIM_DIR") >> "$GITHUB_PATH"
+            fi
+          fi
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
