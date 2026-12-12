@@ -315,5 +315,57 @@ void main() {
       expect(inner.contains(r"printf '%s\\n'"), isTrue);
       expect(inner.contains('/etc/sudoers.d/linkpc'), isTrue);
     });
+
+    test('replaces Russian DNS servers and bypass rules with non-Russian DNS', () {
+      final raw = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'https', 'server': '1.1.1.1', 'path': '/dns-query'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '77.88.8.8'},
+            {'tag': 'dns-local', 'type': 'local'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [
+          {'tag': 'proxy', 'type': 'vless'},
+          {'tag': 'direct', 'type': 'direct'},
+        ],
+        'route': {
+          'rules': [
+            {'ip_cidr': ['77.88.8.8/32', '77.88.8.1/32'], 'outbound': 'direct'},
+          ],
+        },
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeSmart),
+      ) as Map<String, dynamic>;
+
+      final servers = (prepared['dns']['servers'] as List).cast<Map<String, dynamic>>();
+      final directSrv = servers.firstWhere((s) => s['tag'] == 'dns-direct');
+      final localSrv = servers.firstWhere((s) => s['tag'] == 'dns-local');
+      expect(directSrv['server'], '8.8.8.8');
+      expect(localSrv['server'], '8.8.8.8');
+      expect(
+        servers.any((s) => (s['server']?.toString() ?? '').contains('77.88.8.')),
+        isFalse,
+      );
+
+      final routeRules = (prepared['route']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        routeRules.any((r) =>
+            r['ip_cidr'] is List &&
+            ((r['ip_cidr'] as List).contains('77.88.8.8/32') ||
+                (r['ip_cidr'] as List).contains('77.88.8.1/32'))),
+        isFalse,
+      );
+      expect(
+        routeRules.any((r) =>
+            r['outbound'] == 'direct' &&
+            r['ip_cidr'] is List &&
+            (r['ip_cidr'] as List).contains('8.8.8.8/32')),
+        isTrue,
+      );
+    });
   });
 }

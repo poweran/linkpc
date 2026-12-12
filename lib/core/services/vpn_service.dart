@@ -450,6 +450,19 @@ class VpnService {
     '9.9.9.9',
   };
 
+  static const String _defaultDirectDnsServer = '8.8.8.8';
+  static const String _altDirectDnsServer = '9.9.9.9';
+
+  static bool _isRussianDnsAddress(String? value) {
+    if (value == null) return false;
+    final v = value.trim().toLowerCase();
+    if (v.isEmpty) return false;
+    return v.startsWith('77.88.8.') ||
+        v.contains('://77.88.8.') ||
+        v.startsWith('2a02:6b8::feed:') ||
+        v.contains('dns.yandex.');
+  }
+
   static const Set<String> _dialerTunedOutboundTypes = {
     'vless',
     'direct',
@@ -589,27 +602,54 @@ class VpnService {
       dns['cache_capacity'] ??= 4096;
       dns['independent_cache'] = true;
       final dnsServers = (dns['servers'] as List<dynamic>?) ?? [];
+      final remoteDnsHosts = <String>{};
+      for (final srv in dnsServers) {
+        if (srv is Map && srv['tag'] == 'dns-remote') {
+          final s = srv['server']?.toString().trim();
+          final a = srv['address']?.toString().trim();
+          if (s != null && s.isNotEmpty) remoteDnsHosts.add(s);
+          if (a != null && a.isNotEmpty) remoteDnsHosts.add(a);
+        }
+      }
+      final fallbackDirectDns = remoteDnsHosts.contains(_defaultDirectDnsServer)
+          ? _altDirectDnsServer
+          : _defaultDirectDnsServer;
+
       String? directDnsTag;
+      String? directDnsIp;
       for (final srv in dnsServers) {
         if (srv is Map) {
           if (srv['detour'] == 'direct') {
             srv.remove('detour');
           }
-          if (srv['type'] == 'local') {
-            srv['type'] = 'udp';
-            srv['server'] = '77.88.8.8';
-          }
           final tag = srv['tag']?.toString();
+          final rawServer = srv['server']?.toString();
+          final rawAddress = srv['address']?.toString();
+          if (srv['type'] == 'local' ||
+              _isRussianDnsAddress(rawServer) ||
+              _isRussianDnsAddress(rawAddress)) {
+            srv['type'] = 'udp';
+            srv['server'] = fallbackDirectDns;
+            srv.remove('address');
+            srv.remove('path');
+          }
           final server = srv['server']?.toString();
           final address = srv['address']?.toString();
           if (directDnsTag == null &&
               tag != null &&
               tag.isNotEmpty &&
+              tag != 'dns-remote' &&
               (tag == 'dns-direct' ||
                   tag == 'direct' ||
-                  server == '77.88.8.8' ||
-                  address == '77.88.8.8')) {
+                  server == fallbackDirectDns ||
+                  address == fallbackDirectDns)) {
             directDnsTag = tag;
+            final candidate = server ?? address;
+            if (candidate != null &&
+                InternetAddress.tryParse(candidate) != null &&
+                !remoteDnsHosts.contains(candidate)) {
+              directDnsIp = candidate;
+            }
           }
         }
       }
@@ -674,6 +714,15 @@ class VpnService {
       route['auto_detect_interface'] = true;
       final rules = (route['rules'] as List<dynamic>?) ?? [];
 
+      // Strip any Russian DNS IPs from existing route rules
+      rules.removeWhere((r) {
+        if (r is! Map) return false;
+        final cidrs = r['ip_cidr'];
+        if (cidrs is! List) return false;
+        cidrs.removeWhere((c) => _isRussianDnsAddress(c?.toString()));
+        return cidrs.isEmpty;
+      });
+
       // Reject IPv6 traffic instantly with TCP RST instead of dropping into a blackhole,
       // so dual-stack mobile browsers (Happy Eyeballs RFC 8305) immediately connect via IPv4 tunnel
       rules.removeWhere((r) => r is Map && r['ip_version'] == 6);
@@ -726,13 +775,18 @@ class VpnService {
       // Insert direct routing rules right after DoT rejection (before any catch-all proxy rules)
       int directInsertIdx = dotInsertIdx + 1;
 
-      // Ensure direct DNS IPs bypass the tunnel directly
-      final bool hasDirectDnsRule = rules.any((r) => r is Map && r['ip_cidr'] is List && (r['ip_cidr'] as List).contains('77.88.8.8/32'));
-      if (!hasDirectDnsRule) {
-        rules.insert(directInsertIdx++, {
-          "ip_cidr": ["77.88.8.8/32", "77.88.8.1/32"],
-          "outbound": "direct"
-        });
+      // Ensure direct DNS IP bypasses the tunnel directly
+      if (directDnsIp != null) {
+        final directCidr = '$directDnsIp/32';
+        final bool hasDirectDnsRule = rules.any(
+          (r) => r is Map && r['ip_cidr'] is List && (r['ip_cidr'] as List).contains(directCidr),
+        );
+        if (!hasDirectDnsRule) {
+          rules.insert(directInsertIdx++, {
+            "ip_cidr": [directCidr],
+            "outbound": "direct"
+          });
+        }
       }
 
       // Ensure private LAN ranges bypass the tunnel directly
