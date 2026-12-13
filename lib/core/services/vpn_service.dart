@@ -504,13 +504,6 @@ class VpnService {
     'ipv6.msftconnecttest.com',
   ];
 
-  static const Set<String> _tcpStreamTransports = {
-    'httpupgrade',
-    'http',
-    'ws',
-    'grpc',
-  };
-
   /// Injects inbounds (mixed proxy 2080 + tun) and routing rules into sing-box config
   static String prepareConfig(
     String rawConfig, {
@@ -557,7 +550,7 @@ class VpnService {
           "type": "tun",
           "tag": "tun-in",
           "address": ["172.19.0.1/30"],
-          "mtu": isMobile ? 1400 : (Platform.isMacOS ? 9000 : 1500),
+          "mtu": isMobile ? 1400 : 1500,
           "auto_route": true,
           "strict_route": false,
           "stack": isMobile ? "gvisor" : "mixed",
@@ -574,7 +567,6 @@ class VpnService {
 
       // Normalize outbounds transport path and apply fast mobile dialer/keepalive defaults
       final muxOutboundTags = <String>{};
-      bool hasTcpTunnelOutbound = false;
       final outbounds = (map['outbounds'] as List<dynamic>?) ?? [];
       for (final ob in outbounds) {
         if (ob is Map) {
@@ -603,22 +595,12 @@ class VpnService {
               t['ping_timeout'] ??= '15s';
             }
           }
-          final isMuxEnabled =
-              ob['multiplex'] is Map && (ob['multiplex'] as Map)['enabled'] == true;
-          if (isMuxEnabled) {
+          if (ob['multiplex'] is Map &&
+              (ob['multiplex'] as Map)['enabled'] == true) {
             final tag = ob['tag']?.toString();
             if (tag != null && tag.isNotEmpty) {
               muxOutboundTags.add(tag);
             }
-          }
-          final transportType = (ob['transport'] is Map)
-              ? (ob['transport'] as Map)['type']?.toString().toLowerCase()
-              : null;
-          if ((obType == 'vless' || obType == 'vmess' || obType == 'trojan') &&
-              (isMuxEnabled ||
-                  transportType == null ||
-                  _tcpStreamTransports.contains(transportType))) {
-            hasTcpTunnelOutbound = true;
           }
         }
       }
@@ -946,17 +928,11 @@ class VpnService {
                 r['process_path_regex'] is List));
       }
 
-      // Reject sniff-verified QUIC destined for TCP-encapsulated VLESS tunnels (placed after
-      // all direct rules so domestic QUIC and non-QUIC UDP/WebRTC work natively, while
-      // Chrome/Gemini immediately switch to HTTP/2 over TCP instead of xudp-over-h2mux).
+      // Never reject QUIC/UDP-443 in route rules: in Mixed/GVisor TUN stacks, post-sniff UDP
+      // rejection drops packets without ICMP Port Unreachable, blackholing Firefox/Safari HTTP/3
+      // after DNS HTTPS (`alpn="h2,h3"`) or `Alt-Svc: h3=":443"` upgrades. Let QUIC flow via h2mux/xudp.
       rules.removeWhere(
           (r) => r is Map && r['protocol'] == 'quic' && r['action'] == 'reject');
-      if (hasTcpTunnelOutbound) {
-        rules.add({
-          "protocol": "quic",
-          "action": "reject",
-        });
-      }
 
       route['rules'] = rules;
       map['route'] = route;

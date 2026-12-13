@@ -74,6 +74,11 @@ class _LogsScreenState extends State<LogsScreen> {
 
     _logSub = VpnService.logsStream.listen((entry) {
       if (!mounted) return;
+      if ((_logs.isNotEmpty && _logs.last.id == entry.id) ||
+          (_revealQueue.isNotEmpty && _revealQueue.last.id == entry.id) ||
+          (_pausedLogs.isNotEmpty && _pausedLogs.last.id == entry.id)) {
+        return;
+      }
       if (!_autoScrollController.autoScroll) {
         _pausedLogs.add(entry);
         if (_pausedLogs.length > _maxLogs) {

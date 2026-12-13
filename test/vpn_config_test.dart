@@ -120,8 +120,8 @@ void main() {
         isFalse,
       );
       expect(
-        routeRules.last,
-        {'protocol': 'quic', 'action': 'reject'},
+        routeRules.any((r) => r['protocol'] == 'quic' && r['action'] == 'reject'),
+        isFalse,
       );
     });
 
@@ -298,6 +298,7 @@ void main() {
       final desktopTun = inbounds.firstWhere((i) => i['type'] == 'tun');
       expect(desktopTun['tag'], 'tun-in');
       expect(desktopTun['stack'], 'mixed');
+      expect(desktopTun['mtu'], 1500);
       expect(desktopTun['auto_route'], true);
       expect(desktopTun['strict_route'], false);
       expect(desktopTun['endpoint_independent_nat'], true);
