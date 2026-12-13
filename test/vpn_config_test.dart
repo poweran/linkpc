@@ -119,6 +119,10 @@ void main() {
         routeRules.any((r) => r['network'] == 'udp' && r['port'] == 443 && r['action'] == 'reject'),
         isFalse,
       );
+      expect(
+        routeRules.last,
+        {'protocol': 'quic', 'action': 'reject'},
+      );
     });
 
     test('keeps UDP dns-remote when routed through h2mux outbound', () {
@@ -273,30 +277,56 @@ void main() {
       expect(clashApi['secret'], 'test-secret-token');
     });
 
-    test('injects tun-in with gvisor and auto_route when TUN is enabled', () {
+    test('injects tun-in with mixed stack on desktop, gvisor on mobile, and short-circuits IPv6 NCSI probes', () {
       final raw = jsonEncode({
         'dns': {'servers': [], 'rules': []},
         'outbounds': [],
         'route': {'rules': []},
       });
 
-      final prepared = jsonDecode(
+      final preparedDesktop = jsonDecode(
         VpnService.prepareConfig(
           raw,
           routingMode: AppConstants.routeModeSmart,
           forceTunForTest: true,
+          isMobileOverride: false,
         ),
       ) as Map<String, dynamic>;
 
-      final inbounds = (prepared['inbounds'] as List).cast<Map<String, dynamic>>();
+      final inbounds = (preparedDesktop['inbounds'] as List).cast<Map<String, dynamic>>();
       expect(inbounds.any((i) => i['type'] == 'mixed' && i['listen_port'] == 2080), isTrue);
-      final tun = inbounds.firstWhere((i) => i['type'] == 'tun');
-      expect(tun['tag'], 'tun-in');
-      expect(tun['stack'], 'gvisor');
-      expect(tun['auto_route'], true);
-      expect(tun['strict_route'], false);
-      expect(tun['endpoint_independent_nat'], true);
-      expect(tun['address'], ['172.19.0.1/30']);
+      final desktopTun = inbounds.firstWhere((i) => i['type'] == 'tun');
+      expect(desktopTun['tag'], 'tun-in');
+      expect(desktopTun['stack'], 'mixed');
+      expect(desktopTun['auto_route'], true);
+      expect(desktopTun['strict_route'], false);
+      expect(desktopTun['endpoint_independent_nat'], true);
+      expect(desktopTun['address'], ['172.19.0.1/30']);
+
+      final dnsRules = (preparedDesktop['dns']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        dnsRules.any((r) =>
+            r['action'] == 'predefined' &&
+            r['rcode'] == 'NOERROR' &&
+            r['domain'] is List &&
+            (r['domain'] as List).contains('ipv6.msftncsi.com') &&
+            (r['domain'] as List).contains('ipv6.msftconnecttest.com')),
+        isTrue,
+      );
+
+      final preparedMobile = jsonDecode(
+        VpnService.prepareConfig(
+          raw,
+          routingMode: AppConstants.routeModeSmart,
+          forceTunForTest: true,
+          isMobileOverride: true,
+        ),
+      ) as Map<String, dynamic>;
+      final mobileTun = (preparedMobile['inbounds'] as List)
+          .cast<Map<String, dynamic>>()
+          .firstWhere((i) => i['type'] == 'tun');
+      expect(mobileTun['stack'], 'gvisor');
+      expect(mobileTun['mtu'], 1400);
     });
 
     test('builds valid AppleScript without unescaped quotes for macOS TUN setup', () {

@@ -499,6 +499,18 @@ class VpnService {
   static const String _yandexMusicProcessPathRegex =
       r'(?i).*(Яндекс Музыка|Yandex[ _-]?Music|YandexMusic).*';
 
+  static const List<String> _ipv6OnlyProbeDomains = [
+    'ipv6.msftncsi.com',
+    'ipv6.msftconnecttest.com',
+  ];
+
+  static const Set<String> _tcpStreamTransports = {
+    'httpupgrade',
+    'http',
+    'ws',
+    'grpc',
+  };
+
   /// Injects inbounds (mixed proxy 2080 + tun) and routing rules into sing-box config
   static String prepareConfig(
     String rawConfig, {
@@ -509,6 +521,7 @@ class VpnService {
     String? clashApiController,
     String? clashApiSecret,
     bool forceTunForTest = false,
+    bool? isMobileOverride,
   }) {
     try {
       final map = json.decode(rawConfig) as Map<String, dynamic>;
@@ -531,21 +544,23 @@ class VpnService {
         }
       ];
 
-      // Inject TUN inbound on Mobile (Android / iOS), macOS, and Windows (when enableTun is active)
-      // Must use "gvisor" stack on mobile (Android/iOS) because non-root VpnService cannot use kernel system stack.
-      // MTU 1400 is ideal for mobile LTE/5G carriers to avoid outer packet fragmentation.
-      if (Platform.isAndroid ||
-          Platform.isIOS ||
+      // Inject TUN inbound on Mobile (Android / iOS), macOS, and Windows (when enableTun is active).
+      // Mobile (Android/iOS) uses "gvisor" because non-root VpnService cannot use kernel system stack.
+      // Desktop (Windows Wintun / macOS utun / Linux) runs elevated with "mixed" stack (system TCP + packet NAT),
+      // eliminating userspace gVisor TCP `endpoint not connected` errors and triple PreMatch process lookups.
+      final bool isMobile =
+          isMobileOverride ?? (Platform.isAndroid || Platform.isIOS);
+      if (isMobile ||
           forceTunForTest ||
           ((Platform.isMacOS || Platform.isWindows) && enableTun)) {
         final tunInbound = <String, dynamic>{
           "type": "tun",
           "tag": "tun-in",
           "address": ["172.19.0.1/30"],
-          "mtu": Platform.isMacOS ? 9000 : (Platform.isWindows ? 1500 : 1400),
+          "mtu": isMobile ? 1400 : (Platform.isMacOS ? 9000 : 1500),
           "auto_route": true,
           "strict_route": false,
-          "stack": "gvisor",
+          "stack": isMobile ? "gvisor" : "mixed",
           "endpoint_independent_nat": true,
         };
         // Bypass Russian apps on Android directly at TUN level (skips gvisor overhead)
@@ -559,6 +574,7 @@ class VpnService {
 
       // Normalize outbounds transport path and apply fast mobile dialer/keepalive defaults
       final muxOutboundTags = <String>{};
+      bool hasTcpTunnelOutbound = false;
       final outbounds = (map['outbounds'] as List<dynamic>?) ?? [];
       for (final ob in outbounds) {
         if (ob is Map) {
@@ -587,11 +603,22 @@ class VpnService {
               t['ping_timeout'] ??= '15s';
             }
           }
-          if (ob['multiplex'] is Map && (ob['multiplex'] as Map)['enabled'] == true) {
+          final isMuxEnabled =
+              ob['multiplex'] is Map && (ob['multiplex'] as Map)['enabled'] == true;
+          if (isMuxEnabled) {
             final tag = ob['tag']?.toString();
             if (tag != null && tag.isNotEmpty) {
               muxOutboundTags.add(tag);
             }
+          }
+          final transportType = (ob['transport'] is Map)
+              ? (ob['transport'] as Map)['type']?.toString().toLowerCase()
+              : null;
+          if ((obType == 'vless' || obType == 'vmess' || obType == 'trojan') &&
+              (isMuxEnabled ||
+                  transportType == null ||
+                  _tcpStreamTransports.contains(transportType))) {
+            hasTcpTunnelOutbound = true;
           }
         }
       }
@@ -708,8 +735,8 @@ class VpnService {
           dns['final'] = remoteDnsTag;
         }
       }
+      final dnsRules = (dns['rules'] as List<dynamic>?) ?? [];
       if (routingMode == AppConstants.routeModeSmart && directDnsTag != null) {
-        final dnsRules = (dns['rules'] as List<dynamic>?) ?? [];
         final hasSmartDnsRule = dnsRules.any((r) =>
             r is Map &&
             r['domain_suffix'] is List &&
@@ -726,20 +753,37 @@ class VpnService {
             "server": directDnsTag,
           });
         }
-        dns['rules'] = dnsRules;
       } else if (routingMode == AppConstants.routeModeAll) {
         // Strip server-injected RU direct DNS rules when user chooses Full Tunnel
-        final dnsRules = (dns['rules'] as List<dynamic>?) ?? [];
         dnsRules.removeWhere((r) =>
             r is Map &&
             (directDnsTag == null || r['server'] == directDnsTag || r['server'] == 'dns-direct') &&
             (r['domain_suffix'] is List || r['domain_keyword'] is List));
-        dns['rules'] = dnsRules;
       }
+
+      // Short-circuit IPv6-only Windows NCSI probe domains locally (0ms empty NOERROR)
+      // so svchost.exe doesn't send futile A queries through the remote VPN tunnel (~415ms SOA).
+      dnsRules.removeWhere((r) =>
+          r is Map &&
+          r['action'] == 'predefined' &&
+          r['domain'] is List &&
+          (r['domain'] as List).contains('ipv6.msftncsi.com'));
+      final anyDnsIdx = dnsRules.indexWhere((r) => r is Map && r['outbound'] == 'any');
+      final probeInsertIdx = anyDnsIdx >= 0 ? anyDnsIdx + 1 : 0;
+      dnsRules.insert(probeInsertIdx, {
+        "domain": _ipv6OnlyProbeDomains,
+        "action": "predefined",
+        "rcode": "NOERROR",
+      });
+      dns['rules'] = dnsRules;
       map['dns'] = dns;
 
       final route = (map['route'] as Map<String, dynamic>?) ?? {};
       route['auto_detect_interface'] = true;
+      final defaultResolver = remoteDnsTag ?? directDnsTag;
+      if (defaultResolver != null && defaultResolver.isNotEmpty) {
+        route['default_domain_resolver'] ??= defaultResolver;
+      }
       final rules = (route['rules'] as List<dynamic>?) ?? [];
 
       // Strip any Russian DNS IPs from existing route rules
@@ -900,6 +944,18 @@ class VpnService {
                 r['package_name'] is List ||
                 r['process_name'] is List ||
                 r['process_path_regex'] is List));
+      }
+
+      // Reject sniff-verified QUIC destined for TCP-encapsulated VLESS tunnels (placed after
+      // all direct rules so domestic QUIC and non-QUIC UDP/WebRTC work natively, while
+      // Chrome/Gemini immediately switch to HTTP/2 over TCP instead of xudp-over-h2mux).
+      rules.removeWhere(
+          (r) => r is Map && r['protocol'] == 'quic' && r['action'] == 'reject');
+      if (hasTcpTunnelOutbound) {
+        rules.add({
+          "protocol": "quic",
+          "action": "reject",
+        });
       }
 
       route['rules'] = rules;

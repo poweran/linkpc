@@ -150,10 +150,13 @@ enum LogCategory {
     }
     return msg.startsWith('inbound connection') ||
         msg.startsWith('inbound packet connection') ||
+        msg.startsWith('inbound dns ') ||
         msg.startsWith('outbound connection') ||
         msg.startsWith('outbound packet connection') ||
+        msg.startsWith('outbound multiplex ') ||
         msg.startsWith('open connection') ||
         msg.startsWith('exchanged ') ||
+        msg.startsWith('cached ') ||
         msg.startsWith('lookup ');
   }
 }

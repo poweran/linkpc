@@ -410,6 +410,8 @@ class LogCompactor {
 
     if (lower.startsWith('outbound connection to ') ||
         lower.startsWith('outbound packet connection to ') ||
+        lower.startsWith('outbound multiplex connection to ') ||
+        lower.startsWith('outbound multiplex packet connection to ') ||
         lower.startsWith('inbound connection to ') ||
         lower.startsWith('inbound packet connection to ')) {
       return [
@@ -421,7 +423,8 @@ class LogCompactor {
     }
 
     if (lower.startsWith('inbound connection from ') ||
-        lower.startsWith('inbound packet connection from ')) {
+        lower.startsWith('inbound packet connection from ') ||
+        lower.startsWith('inbound dns packet from ')) {
       return [
         for (int i = 0; i < raw.length; i++)
           i == 0 && raw[i].baseKey == 'addr'
@@ -439,11 +442,15 @@ class LogCompactor {
       ];
     }
 
-    if (lower.startsWith('exchanged ')) {
+    if (lower.startsWith('exchanged ') || lower.startsWith('cached ')) {
       var addrOrdinal = 0;
       var numOrdinal = 0;
-      final isSoa = lower.startsWith('exchanged soa ');
-      final isAOrAaaa = lower.startsWith('exchanged a ') || lower.startsWith('exchanged aaaa ');
+      final isSoa =
+          lower.startsWith('exchanged soa ') || lower.startsWith('cached soa ');
+      final isAOrAaaa = lower.startsWith('exchanged a ') ||
+          lower.startsWith('exchanged aaaa ') ||
+          lower.startsWith('cached a ') ||
+          lower.startsWith('cached aaaa ');
       return [
         for (final rm in raw)
           if (rm.baseKey == 'addr')
@@ -1131,6 +1138,7 @@ class LogCompactor {
           out.writeln('  • $paddedVal  $cntStr  $latStr$secStr'.trimRight());
         }
       }
+      final fieldSegments = <String>[];
       if (group.variedFields.isNotEmpty) {
         final orderedEntries = group.variedFields.entries.toList()
           ..sort((a, b) {
@@ -1141,15 +1149,26 @@ class LogCompactor {
             }
             return rank(a.key).compareTo(rank(b.key));
           });
-        final fieldsText = orderedEntries.map((e) {
+        for (final e in orderedEntries) {
           if (e.key == 'elapsed' && group.elapsedStats != null) {
             final s = group.elapsedStats!;
-            return 'elapsed=${s.rangeLabel} (p50=${ElapsedStats.formatMs(s.p50Ms)})';
+            fieldSegments.add(
+              'elapsed=${s.rangeLabel} (p50=${ElapsedStats.formatMs(s.p50Ms)})',
+            );
+          } else {
+            final formatted = formatValueCounts(e.value);
+            fieldSegments.add('${e.key}=[${formatted.join(', ')}]');
           }
-          final formatted = formatValueCounts(e.value);
-          return '${e.key}=[${formatted.join(', ')}]';
-        }).join(' | ');
-        out.writeln('  fields: $fieldsText');
+        }
+      }
+      for (final traceKey in const ['tick', 'conn']) {
+        final commonVal = group.commonFields[traceKey];
+        if (commonVal != null && commonVal.isNotEmpty) {
+          fieldSegments.add('$traceKey=$commonVal');
+        }
+      }
+      if (fieldSegments.isNotEmpty) {
+        out.writeln('  fields: ${fieldSegments.join(' | ')}');
       }
     }
 

@@ -263,5 +263,33 @@ void main() {
       expect(fieldsLine.indexOf('elapsed='), lessThan(fieldsLine.indexOf('tick=')));
       expect(fieldsLine.indexOf('elapsed='), lessThan(fieldsLine.indexOf('conn=')));
     });
+
+    test('uses semantic DNS slots for cached records and preserves shared conn in compact export', () {
+      final entries = [
+        LogEntry(
+          level: LogLevel.info,
+          category: LogCategory.network,
+          tag: 'box',
+          message: 'cached CNAME ipv6.msftncsi.com.edgesuite.net. 223 IN CNAME a978.i6g1.akamai.net.',
+          fields: {'component': 'dns', 'conn': '1057623310', 'elapsed': '0ms'},
+        ),
+        LogEntry(
+          level: LogLevel.info,
+          category: LogCategory.network,
+          tag: 'box',
+          message: 'cached CNAME ipv6.msftncsi.com. 223 IN CNAME ipv6.msftncsi.com.edgesuite.net.',
+          fields: {'component': 'dns', 'conn': '1057623310', 'elapsed': '0ms'},
+        ),
+      ];
+
+      final groups = LogCompactor.groupEntries(entries);
+      expect(groups.length, 1);
+      expect(groups.first.displayMessage, 'cached CNAME {domain} 223 IN CNAME {answer}');
+      expect(groups.first.primaryKey, 'domain');
+
+      final exported = LogCompactor.formatCompactExport(entries);
+      expect(exported, contains('cached CNAME {domain} 223 IN CNAME {answer}'));
+      expect(exported, contains('fields: conn=1057623310'));
+    });
   });
 }
