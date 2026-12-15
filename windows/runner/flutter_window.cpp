@@ -115,6 +115,72 @@ void TerminateBundledSingBox() {
   ::CloseHandle(snapshot);
 }
 
+std::wstring Utf8ToWide(const std::string& input) {
+  if (input.empty()) return L"";
+  int size_needed = ::MultiByteToWideChar(
+      CP_UTF8, 0, input.data(), static_cast<int>(input.size()), nullptr, 0);
+  if (size_needed <= 0) return L"";
+  std::wstring wide(static_cast<size_t>(size_needed), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, input.data(), static_cast<int>(input.size()),
+                        wide.data(), size_needed);
+  return wide;
+}
+
+std::wstring ResolveWindowsDnsBackupPath(
+    const std::wstring& explicit_backup_path) {
+  if (!explicit_backup_path.empty()) {
+    return explicit_backup_path;
+  }
+  wchar_t appdata[MAX_PATH] = {};
+  DWORD len = ::GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) return L"";
+  return std::wstring(appdata, len) +
+         L"\\net.linkpc.client\\linkpc\\linkpc_windows_dns_backup.json";
+}
+
+void RestoreWindowsSystemDnsIfNeeded(const std::wstring& explicit_backup_path) {
+  std::wstring backup_path = ResolveWindowsDnsBackupPath(explicit_backup_path);
+  if (backup_path.empty()) return;
+  if (::GetFileAttributesW(backup_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return;
+  }
+
+  ::SetEnvironmentVariableW(L"LINKPC_DNS_BACKUP_PATH", backup_path.c_str());
+
+  std::wstring cmd =
+      L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden "
+      L"-ExecutionPolicy Bypass -Command \""
+      L"$p=$env:LINKPC_DNS_BACKUP_PATH;"
+      L"if($p -and (Test-Path -LiteralPath $p)){"
+      L"try{"
+      L"$raw=[System.IO.File]::ReadAllText($p,[System.Text.Encoding]::UTF8)|ConvertFrom-Json;"
+      L"$all=@(Get-NetAdapter -EA SilentlyContinue);"
+      L"foreach($prop in $raw.PSObject.Properties){"
+      L"$g=$prop.Name;$e=$prop.Value;$al=if($e -and $e.alias){$e.alias.ToString()}else{''};"
+      L"$ad=$all|Where-Object{$_.InterfaceGuid.ToString()-eq $g}|Select-Object -First 1;"
+      L"if(-not $ad -and $al){$ad=$all|Where-Object{$_.Name -eq $al}|Select-Object -First 1};"
+      L"if($ad){"
+      L"$s=@();if($e -and $null -ne $e.servers){$s=@($e.servers|ForEach-Object{$_.ToString().Trim()}|Where-Object{$_})};"
+      L"if($s.Count -eq 0){Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses -EA SilentlyContinue}"
+      L"else{Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses $s -EA SilentlyContinue}"
+      L"}"
+      L"}"
+      L"}catch{}"
+      L"Remove-Item -LiteralPath $p -Force -EA SilentlyContinue;"
+      L"Clear-DnsClientCache -EA SilentlyContinue"
+      L"}\"";
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    ::WaitForSingleObject(pi.hProcess, 4000);
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+  }
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -181,6 +247,13 @@ void FlutterWindow::SetupWindowsChannel() {
         }
         if (method == "relaunchElevated") {
           result->Success(flutter::EncodableValue(RelaunchElevated()));
+          return;
+        }
+        if (method == "setDnsBackupPath") {
+          if (const auto* path = std::get_if<std::string>(call.arguments())) {
+            dns_backup_path_ = Utf8ToWide(*path);
+          }
+          result->Success();
           return;
         }
         if (method == "showWindow") {
@@ -357,6 +430,7 @@ bool FlutterWindow::RelaunchElevated() {
 void FlutterWindow::CleanupTunnelArtifacts() {
   DisableWindowsProxyRegistry();
   TerminateBundledSingBox();
+  RestoreWindowsSystemDnsIfNeeded(dns_backup_path_);
 }
 
 std::wstring FlutterWindow::BuildStatusLabel() const {

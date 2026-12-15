@@ -72,6 +72,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val PREFS_NAME = "linkpc_vpn_service_state"
         private const val KEY_LAST_CONFIG = "last_config"
         private const val KEY_LAST_ROUTING_MODE = "last_routing_mode"
+        private const val SYSTEM_DNS_ADDRESS = "8.8.8.8"
 
         private const val GRAPH_HISTORY_SIZE = 40
         private const val GRAPH_WIDTH_PX = 360
@@ -768,27 +769,11 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
 
         if (options.autoRoute) {
-            var hasDns = false
             try {
-                val dnsIt = options.dnsServerAddress
-                while (dnsIt != null && dnsIt.hasNext()) {
-                    val dns = dnsIt.next()
-                    if (!dns.isNullOrBlank()) {
-                        builder.addDnsServer(dns)
-                        VpnEvents.log("TUN", "Добавлен DNS сервер: $dns")
-                        hasDns = true
-                    }
-                }
+                builder.addDnsServer(SYSTEM_DNS_ADDRESS)
+                VpnEvents.log("TUN", "Системный DNS шлюза установлен на $SYSTEM_DNS_ADDRESS")
             } catch (e: Exception) {
                 VpnEvents.log("TUN", "Ошибка настройки DNS: ${e.message}")
-            }
-
-            // Use a single virtual gateway DNS if none were provided (all DNS is intercepted by hijack-dns).
-            if (!hasDns) {
-                try {
-                    builder.addDnsServer("172.19.0.2")
-                    VpnEvents.log("TUN", "Добавлен DNS сервер: 172.19.0.2")
-                } catch (_: Exception) {}
             }
 
             val addedRoutes = HashSet<String>()

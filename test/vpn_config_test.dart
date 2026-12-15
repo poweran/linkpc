@@ -423,5 +423,38 @@ void main() {
 
       expect(prepared['dns']['final'], 'dns-remote');
     });
+
+    test('sets systemDnsAddress to 8.8.8.8 and builds PowerShell 5.1 compatible DNS scripts', () {
+      expect(VpnService.systemDnsAddress, '8.8.8.8');
+
+      expect(
+        VpnService.parseMacOsDnsOutput("There aren't any DNS Servers set on Wi-Fi."),
+        ['Empty'],
+      );
+      expect(
+        VpnService.parseMacOsDnsOutput('8.8.8.8\n172.19.0.2\n1.1.1.1\n'),
+        ['8.8.8.8', '1.1.1.1'],
+      );
+      expect(
+        VpnService.parseMacOsDnsOutput('172.19.0.2\n'),
+        ['Empty'],
+      );
+
+      final setScript = VpnService.buildWindowsSetSystemDnsScript();
+      expect(setScript.contains('Get-NetAdapter'), isTrue);
+      expect(setScript.contains('Set-DnsClientServerAddress'), isTrue);
+      expect(setScript.contains('Clear-DnsClientCache'), isTrue);
+      expect(setScript.contains('LINKPC_DNS_BACKUP_PATH'), isTrue);
+      expect(setScript.contains('LINKPC_TARGET_DNS'), isTrue);
+      expect(setScript.contains('-AsHashtable'), isFalse);
+
+      final restoreScript = VpnService.buildWindowsRestoreSystemDnsScript();
+      expect(restoreScript.contains('Get-NetAdapter'), isTrue);
+      expect(restoreScript.contains('Set-DnsClientServerAddress'), isTrue);
+      expect(restoreScript.contains('-ResetServerAddresses'), isTrue);
+      expect(restoreScript.contains('Clear-DnsClientCache'), isTrue);
+      expect(restoreScript.contains('LINKPC_DNS_BACKUP_PATH'), isTrue);
+      expect(restoreScript.contains('-AsHashtable'), isFalse);
+    });
   });
 }

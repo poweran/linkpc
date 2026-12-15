@@ -59,6 +59,7 @@ class FlutterWindow : public Win32Window {
   int64_t current_down_speed_ = 0;
   int64_t current_up_speed_ = 0;
   int64_t current_total_bytes_ = 0;
+  std::wstring dns_backup_path_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

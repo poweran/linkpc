@@ -80,8 +80,12 @@ class VpnService {
       _activeDesktopTrayChannel?.setMethodCallHandler(_handleDesktopTrayMethodCall);
       _syncDesktopTray(force: true);
       if (Platform.isMacOS) {
-        unawaited(_restoreStaleMacOsTunDnsIfIdle());
+        unawaited(_restoreStaleMacOsSystemDnsIfIdle());
+      } else if (Platform.isWindows) {
+        unawaited(_restoreStaleWindowsSystemDnsIfIdle());
       }
+    } else if (Platform.isLinux) {
+      unawaited(_restoreStaleLinuxSystemDnsIfIdle());
     }
   }
 
@@ -1596,8 +1600,8 @@ class VpnService {
 
       // Ensure standard macOS web proxy is turned off so it doesn't conflict with TUN routing
       await _setMacOsProxy(enabled: false);
-      // Point macOS system DNS to the TUN gateway so mDNSResponder cannot leak ISP DNS via en0
-      await _setMacOsTunDns(enabled: true);
+      // Always replace macOS system DNS with 8.8.8.8 while the gateway is active
+      await _setMacOsSystemDns(enabled: true);
 
       logStructured(
         'Шлюз linkpc активен (TUN режим). Весь системный трафик защищен.',
@@ -1740,7 +1744,9 @@ class VpnService {
           fields: {'proxy': '127.0.0.1:2080'},
         );
         await _setWindowsProxy(enabled: true, proxy: '127.0.0.1:2080');
+        await _setWindowsSystemDns(enabled: true, waitForTun: false);
       } else if (isWindowsTun) {
+        await _setWindowsSystemDns(enabled: true, waitForTun: true);
         logStructured(
           'Шлюз linkpc активен (Wintun TUN режим). Весь системный трафик защищен.',
           tag: 'TUN',
@@ -1754,6 +1760,9 @@ class VpnService {
           fields: {'proxy': '127.0.0.1:2080'},
         );
         await _setMacOsProxy(enabled: true, host: '127.0.0.1', port: 2080);
+        await _setMacOsSystemDns(enabled: true);
+      } else if (Platform.isLinux) {
+        await _setLinuxSystemDns(enabled: true);
       }
 
       if (!isWindowsTun) {
@@ -1789,17 +1798,20 @@ class VpnService {
       category: LogCategory.service,
     );
 
-    if (Platform.isWindows) {
-      await _setWindowsProxy(enabled: false);
-    } else if (Platform.isMacOS) {
-      await _terminateMacOsSingBoxProcesses();
-      await _setMacOsProxy(enabled: false);
-      await _setMacOsTunDns(enabled: false);
-    }
-
     if (_desktopProcess != null) {
       _desktopProcess!.kill();
       _desktopProcess = null;
+    }
+
+    if (Platform.isWindows) {
+      await _setWindowsProxy(enabled: false);
+      await _setWindowsSystemDns(enabled: false);
+    } else if (Platform.isMacOS) {
+      await _terminateMacOsSingBoxProcesses();
+      await _setMacOsProxy(enabled: false);
+      await _setMacOsSystemDns(enabled: false);
+    } else if (Platform.isLinux) {
+      await _setLinuxSystemDns(enabled: false);
     }
 
     if (Platform.isAndroid || Platform.isIOS) {
@@ -1924,23 +1936,51 @@ class VpnService {
     }
   }
 
-  static const String _macOsTunDnsAddress = '172.19.0.2';
+  static const String systemDnsAddress = '8.8.8.8';
+  static const String _legacyMacOsTunDnsAddress = '172.19.0.2';
   static const String _macOsDnsBackupFileName = 'linkpc_macos_dns_backup.json';
+  static const String _windowsDnsBackupFileName = 'linkpc_windows_dns_backup.json';
+  static const String _linuxDnsBackupFileName = 'linkpc_linux_dns_backup.json';
 
-  static Future<File?> _resolveMacOsDnsBackupFile() async {
+  static Future<File?> _resolveSupportBackupFile(String fileName) async {
     try {
       final supportDir = await getApplicationSupportDirectory();
-      return File('${supportDir.path}${Platform.pathSeparator}$_macOsDnsBackupFileName');
+      return File('${supportDir.path}${Platform.pathSeparator}$fileName');
     } catch (_) {
       return null;
     }
   }
 
-  static Future<void> _restoreStaleMacOsTunDnsIfIdle() async {
+  static Future<File?> _resolveMacOsDnsBackupFile() =>
+      _resolveSupportBackupFile(_macOsDnsBackupFileName);
+
+  static Future<File?> _resolveWindowsDnsBackupFile() =>
+      _resolveSupportBackupFile(_windowsDnsBackupFileName);
+
+  static Future<File?> _resolveLinuxDnsBackupFile() =>
+      _resolveSupportBackupFile(_linuxDnsBackupFileName);
+
+  static Future<void> _restoreStaleMacOsSystemDnsIfIdle() async {
     if (!Platform.isMacOS || _currentStatus != VpnStatus.disconnected) return;
     final backupFile = await _resolveMacOsDnsBackupFile();
     if (backupFile != null && backupFile.existsSync()) {
-      await _setMacOsTunDns(enabled: false);
+      await _setMacOsSystemDns(enabled: false);
+    }
+  }
+
+  static Future<void> _restoreStaleWindowsSystemDnsIfIdle() async {
+    if (!Platform.isWindows || _currentStatus != VpnStatus.disconnected) return;
+    final backupFile = await _resolveWindowsDnsBackupFile();
+    if (backupFile != null && backupFile.existsSync()) {
+      await _setWindowsSystemDns(enabled: false);
+    }
+  }
+
+  static Future<void> _restoreStaleLinuxSystemDnsIfIdle() async {
+    if (!Platform.isLinux || _currentStatus != VpnStatus.disconnected) return;
+    final backupFile = await _resolveLinuxDnsBackupFile();
+    if (backupFile != null && backupFile.existsSync()) {
+      await _setLinuxSystemDns(enabled: false);
     }
   }
 
@@ -1963,7 +2003,7 @@ class VpnService {
     } catch (_) {}
   }
 
-  static List<String> _parseMacOsDnsOutput(String output) {
+  static List<String> parseMacOsDnsOutput(String output) {
     final trimmed = output.trim();
     if (trimmed.isEmpty || trimmed.toLowerCase().contains("aren't any")) {
       return const ['Empty'];
@@ -1971,21 +2011,22 @@ class VpnService {
     final servers = trimmed
         .split('\n')
         .map((line) => line.trim())
-        .where((line) => line.isNotEmpty && line != _macOsTunDnsAddress)
+        .where((line) => line.isNotEmpty && line != _legacyMacOsTunDnsAddress)
         .toList();
     return servers.isEmpty ? const ['Empty'] : servers;
   }
 
-  /// Overrides or restores macOS system DNS servers for active interfaces during TUN mode.
-  static Future<void> _setMacOsTunDns({required bool enabled}) async {
+  /// Overrides or restores macOS system DNS servers for active interfaces while the gateway runs.
+  static Future<void> _setMacOsSystemDns({required bool enabled}) async {
     try {
       final netRes = await Process.run('networksetup', ['-listnetworkserviceorder']);
       final services = _parseMacNetworkServices(netRes.stdout.toString());
       final backupFile = await _resolveMacOsDnsBackupFile();
 
       if (enabled) {
+        final backupExistedBefore = backupFile != null && backupFile.existsSync();
         final Map<String, List<String>> backup = {};
-        if (backupFile != null && backupFile.existsSync()) {
+        if (backupExistedBefore) {
           try {
             final decoded = json.decode(await backupFile.readAsString());
             if (decoded is Map) {
@@ -2001,7 +2042,7 @@ class VpnService {
         for (final service in services) {
           if (!backup.containsKey(service)) {
             final cur = await Process.run('networksetup', ['-getdnsservers', service]);
-            backup[service] = _parseMacOsDnsOutput(cur.stdout.toString());
+            backup[service] = parseMacOsDnsOutput(cur.stdout.toString());
           }
         }
 
@@ -2017,13 +2058,13 @@ class VpnService {
         bool anyUpdated = false;
         for (final service in services) {
           final res = await _runMacOsNetworkSetup(
-            ['-setdnsservers', service, _macOsTunDnsAddress],
+            ['-setdnsservers', service, systemDnsAddress],
           );
           if (res.exitCode == 0) {
             anyUpdated = true;
           } else {
             logStructured(
-              'Не удалось переключить системный DNS macOS на TUN',
+              'Не удалось заменить системный DNS macOS на $systemDnsAddress',
               level: LogLevel.warn,
               tag: 'Network',
               category: LogCategory.network,
@@ -2034,11 +2075,15 @@ class VpnService {
         if (anyUpdated) {
           await _flushMacOsDnsCache();
           logStructured(
-            'Системный DNS macOS перенаправлен в TUN',
+            'Системный DNS macOS заменен на $systemDnsAddress',
             tag: 'Network',
             category: LogCategory.network,
-            fields: {'dns': _macOsTunDnsAddress, 'services': services.join(', ')},
+            fields: {'dns': systemDnsAddress, 'services': services.join(', ')},
           );
+        } else if (!backupExistedBefore && backupFile != null && backupFile.existsSync()) {
+          try {
+            await backupFile.delete();
+          } catch (_) {}
         }
       } else {
         final Map<String, List<String>> backup = {};
@@ -2068,7 +2113,7 @@ class VpnService {
         for (final service in services) {
           if (backup.containsKey(service)) continue;
           final cur = await Process.run('networksetup', ['-getdnsservers', service]);
-          if (cur.stdout.toString().contains(_macOsTunDnsAddress)) {
+          if (cur.stdout.toString().contains(_legacyMacOsTunDnsAddress)) {
             final res = await _runMacOsNetworkSetup(['-setdnsservers', service, 'Empty']);
             if (res.exitCode == 0) {
               anyRestored = true;
@@ -2094,6 +2139,416 @@ class VpnService {
     } catch (e) {
       logStructured(
         'Ошибка изменения системного DNS macOS',
+        level: LogLevel.warn,
+        tag: 'Network',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
+    }
+  }
+
+  /// Builds a PowerShell 5.1+ script that backs up Windows physical adapter DNS settings
+  /// and replaces active adapters' DNS with `$env:LINKPC_TARGET_DNS` (8.8.8.8).
+  static String buildWindowsSetSystemDnsScript() {
+    return r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$backupPath = $env:LINKPC_DNS_BACKUP_PATH
+$targetDns = if ($env:LINKPC_TARGET_DNS) { $env:LINKPC_TARGET_DNS } else { '8.8.8.8' }
+$waitForTun = $env:LINKPC_WAIT_FOR_TUN -eq '1'
+if ($waitForTun) {
+  for ($i = 0; $i -lt 8; $i++) {
+    $hasTun = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+      $_.Status -eq 'Up' -and ($_.InterfaceDescription -match 'Wintun|WireGuard|sing-box|TAP-Windows' -or $_.Name -match '^(tun|utun|sing-tun|wintun)\d*$')
+    }).Count -gt 0
+    if ($hasTun) { break }
+    Start-Sleep -Milliseconds 250
+  }
+}
+$backupExistedBefore = $backupPath -and (Test-Path -LiteralPath $backupPath)
+$backup = @{}
+if ($backupExistedBefore) {
+  try {
+    $rawJson = [System.IO.File]::ReadAllText($backupPath, [System.Text.Encoding]::UTF8)
+    if ($rawJson.Trim()) {
+      $raw = $rawJson | ConvertFrom-Json
+      foreach ($prop in $raw.PSObject.Properties) {
+        $entry = $prop.Value
+        $servers = @()
+        if ($entry -and $null -ne $entry.servers) {
+          $servers = @($entry.servers | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -and $_ -ne '172.19.0.2' })
+        }
+        $backup[$prop.Name] = @{
+          alias = if ($entry -and $entry.alias) { $entry.alias.ToString() } else { '' }
+          servers = $servers
+        }
+      }
+    }
+  } catch {}
+}
+$adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.Name -notmatch 'Loopback' })
+foreach ($a in $adapters) {
+  $isTun = ($a.InterfaceDescription -match 'Wintun|WireGuard|sing-box|TAP-Windows') -or ($a.Name -match '^(tun|utun|sing-tun|wintun)\d*$')
+  $guid = if ($a.InterfaceGuid) { $a.InterfaceGuid.ToString() } else { '' }
+  if (-not $isTun -and $guid -and -not $backup.ContainsKey($guid)) {
+    $staticServers = @()
+    try {
+      $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
+      if (Test-Path -LiteralPath $regPath) {
+        $regProps = Get-ItemProperty -LiteralPath $regPath -Name NameServer -ErrorAction SilentlyContinue
+        $nsVal = if ($regProps -and $regProps.NameServer) { $regProps.NameServer.ToString().Trim() } else { '' }
+        if ($nsVal) {
+          $staticServers = @($nsVal -split '[,\s]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne '172.19.0.2' })
+        }
+      }
+    } catch {}
+    $backup[$guid] = @{
+      alias = $a.Name
+      servers = @($staticServers)
+    }
+  }
+}
+if ($backupPath -and $backup.Count -gt 0) {
+  try {
+    $parent = Split-Path -Parent $backupPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+      New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($backupPath, ($backup | ConvertTo-Json -Depth 4 -Compress), $utf8NoBom)
+  } catch {}
+}
+$updated = 0
+$applied = @()
+$errors = @()
+foreach ($a in $adapters) {
+  try {
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @($targetDns) -ErrorAction Stop
+    $updated++
+    $applied += $a.Name
+  } catch {
+    $errors += "$($a.Name): $($_.Exception.Message)"
+  }
+}
+if ($updated -gt 0) {
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+} elseif (-not $backupExistedBefore -and $backupPath -and (Test-Path -LiteralPath $backupPath)) {
+  Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+}
+@{ updated = $updated; adapters = @($applied); errors = @($errors) } | ConvertTo-Json -Depth 3 -Compress
+''';
+  }
+
+  /// Builds a PowerShell 5.1+ script that restores backed-up Windows adapter DNS settings.
+  static String buildWindowsRestoreSystemDnsScript() {
+    return r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$backupPath = $env:LINKPC_DNS_BACKUP_PATH
+if (-not $backupPath -or -not (Test-Path -LiteralPath $backupPath)) {
+  @{ restored = 0; errors = @() } | ConvertTo-Json -Depth 3 -Compress
+  exit 0
+}
+$restored = 0
+$errors = @()
+try {
+  $rawJson = [System.IO.File]::ReadAllText($backupPath, [System.Text.Encoding]::UTF8)
+  if ($rawJson.Trim()) {
+    $raw = $rawJson | ConvertFrom-Json
+    $allAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)
+    foreach ($prop in $raw.PSObject.Properties) {
+      $guid = $prop.Name
+      $entry = $prop.Value
+      $alias = if ($entry -and $entry.alias) { $entry.alias.ToString() } else { '' }
+      $adapter = $allAdapters | Where-Object { $_.InterfaceGuid.ToString() -eq $guid } | Select-Object -First 1
+      if (-not $adapter -and $alias) {
+        $adapter = $allAdapters | Where-Object { $_.Name -eq $alias } | Select-Object -First 1
+      }
+      if ($adapter) {
+        $servers = @()
+        if ($entry -and $null -ne $entry.servers) {
+          $servers = @($entry.servers | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+        }
+        try {
+          if ($servers.Count -eq 0) {
+            Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ResetServerAddresses -ErrorAction Stop
+          } else {
+            Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $servers -ErrorAction Stop
+          }
+          $restored++
+        } catch {
+          $errors += "$($adapter.Name): $($_.Exception.Message)"
+        }
+      }
+    }
+  }
+} catch {
+  $errors += $_.Exception.Message
+}
+Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+if ($restored -gt 0) {
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+@{ restored = $restored; errors = @($errors) } | ConvertTo-Json -Depth 3 -Compress
+''';
+  }
+
+  static Map<String, dynamic>? _parseLastJsonObject(String stdout) {
+    final lines = stdout
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.startsWith('{') && l.endsWith('}'))
+        .toList();
+    if (lines.isEmpty) return null;
+    try {
+      final decoded = json.decode(lines.last);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Overrides or restores Windows system DNS servers across active adapters.
+  static Future<void> _setWindowsSystemDns({
+    required bool enabled,
+    bool waitForTun = false,
+  }) async {
+    try {
+      final backupFile = await _resolveWindowsDnsBackupFile();
+      if (backupFile == null) return;
+
+      if (enabled) {
+        try {
+          await _windowsChannel.invokeMethod('setDnsBackupPath', backupFile.path);
+        } catch (_) {}
+      }
+
+      final script = enabled
+          ? buildWindowsSetSystemDnsScript()
+          : buildWindowsRestoreSystemDnsScript();
+
+      final env = <String, String>{
+        'LINKPC_DNS_BACKUP_PATH': backupFile.path,
+        if (enabled) 'LINKPC_TARGET_DNS': systemDnsAddress,
+        if (enabled) 'LINKPC_WAIT_FOR_TUN': waitForTun ? '1' : '0',
+      };
+
+      final res = await Process.run(
+        'powershell',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          script,
+        ],
+        environment: env,
+        includeParentEnvironment: true,
+      ).timeout(const Duration(seconds: 12));
+
+      final payload = _parseLastJsonObject(res.stdout.toString());
+      if (enabled) {
+        final updated = (payload?['updated'] as num?)?.toInt() ?? 0;
+        final adapters = (payload?['adapters'] as List<dynamic>?)
+                ?.map((e) => e.toString())
+                .toList() ??
+            const <String>[];
+        final errors = (payload?['errors'] as List<dynamic>?)
+                ?.map((e) => e.toString())
+                .toList() ??
+            const <String>[];
+        if (updated > 0) {
+          logStructured(
+            'Системный DNS Windows заменен на $systemDnsAddress',
+            tag: 'Network',
+            category: LogCategory.network,
+            fields: {'dns': systemDnsAddress, 'adapters': adapters.join(', ')},
+          );
+        } else {
+          logStructured(
+            'Не удалось заменить системный DNS Windows на $systemDnsAddress',
+            level: LogLevel.warn,
+            tag: 'Network',
+            category: LogCategory.network,
+            fields: {
+              if (errors.isNotEmpty) 'errors': errors.join('; '),
+              if (res.stderr.toString().trim().isNotEmpty)
+                'stderr': res.stderr.toString().trim(),
+            },
+          );
+        }
+      } else {
+        final restored = (payload?['restored'] as num?)?.toInt() ?? 0;
+        if (restored > 0) {
+          logStructured(
+            'Системный DNS Windows восстановлен',
+            tag: 'Network',
+            category: LogCategory.network,
+          );
+        }
+      }
+    } catch (e) {
+      logStructured(
+        'Ошибка изменения системного DNS Windows',
+        level: LogLevel.warn,
+        tag: 'Network',
+        category: LogCategory.network,
+        fields: {'error': e.toString()},
+      );
+    }
+  }
+
+  static Future<String?> _getNmcliField(String uuid, String field) async {
+    final res = await Process.run(
+      'nmcli',
+      ['-g', field, 'connection', 'show', uuid],
+    ).timeout(const Duration(seconds: 5));
+    if (res.exitCode != 0) return null;
+    return res.stdout.toString().trim();
+  }
+
+  /// Best-effort override/restore of Linux system DNS via NetworkManager (`nmcli`).
+  static Future<void> _setLinuxSystemDns({required bool enabled}) async {
+    try {
+      final backupFile = await _resolveLinuxDnsBackupFile();
+      if (backupFile == null) return;
+
+      if (enabled) {
+        final listRes = await Process.run(
+          'nmcli',
+          ['-t', '-f', 'UUID,TYPE,DEVICE', 'connection', 'show', '--active'],
+        ).timeout(const Duration(seconds: 5));
+        if (listRes.exitCode != 0) return;
+
+        final backupExistedBefore = backupFile.existsSync();
+        final Map<String, Map<String, String>> backup = {};
+        if (backupExistedBefore) {
+          try {
+            final decoded = json.decode(await backupFile.readAsString());
+            if (decoded is Map) {
+              decoded.forEach((k, v) {
+                if (v is Map) {
+                  backup[k.toString()] = v.map(
+                    (ek, ev) => MapEntry(ek.toString(), ev.toString()),
+                  );
+                }
+              });
+            }
+          } catch (_) {}
+        }
+
+        final targets = <({String uuid, String device})>[];
+        for (final line in listRes.stdout.toString().split('\n')) {
+          final parts = line.trim().split(':');
+          if (parts.length < 3) continue;
+          final uuid = parts[0].trim();
+          final type = parts[1].trim();
+          final device = parts[2].trim();
+          if (uuid.isEmpty || device.isEmpty) continue;
+          if (type != '802-11-wireless' && type != '802-3-ethernet') continue;
+          targets.add((uuid: uuid, device: device));
+          if (!backup.containsKey(uuid)) {
+            final curDns = await _getNmcliField(uuid, 'ipv4.dns') ?? '';
+            final curIgnore =
+                await _getNmcliField(uuid, 'ipv4.ignore-auto-dns') ?? 'no';
+            backup[uuid] = {
+              'device': device,
+              'dns': curDns,
+              'ignoreAutoDns': curIgnore.isEmpty ? 'no' : curIgnore,
+            };
+          }
+        }
+        if (targets.isEmpty) return;
+
+        if (!backupFile.parent.existsSync()) {
+          await backupFile.parent.create(recursive: true);
+        }
+        await backupFile.writeAsString(json.encode(backup));
+
+        final updatedDevices = <String>[];
+        for (final target in targets) {
+          final modRes = await Process.run(
+            'nmcli',
+            [
+              'connection',
+              'modify',
+              target.uuid,
+              'ipv4.dns',
+              systemDnsAddress,
+              'ipv4.ignore-auto-dns',
+              'yes',
+            ],
+          ).timeout(const Duration(seconds: 5));
+          if (modRes.exitCode == 0) {
+            await Process.run(
+              'nmcli',
+              ['device', 'reapply', target.device],
+            ).timeout(const Duration(seconds: 5));
+            updatedDevices.add(target.device);
+          }
+        }
+
+        if (updatedDevices.isNotEmpty) {
+          logStructured(
+            'Системный DNS Linux заменен на $systemDnsAddress',
+            tag: 'Network',
+            category: LogCategory.network,
+            fields: {'dns': systemDnsAddress, 'devices': updatedDevices.join(', ')},
+          );
+        } else if (!backupExistedBefore && backupFile.existsSync()) {
+          try {
+            await backupFile.delete();
+          } catch (_) {}
+        }
+      } else {
+        if (!backupFile.existsSync()) return;
+        final decoded = json.decode(await backupFile.readAsString());
+        bool anyRestored = false;
+        if (decoded is Map) {
+          for (final entry in decoded.entries) {
+            final uuid = entry.key.toString();
+            final data = entry.value is Map ? entry.value as Map : const {};
+            final prevDns = data['dns']?.toString() ?? '';
+            final prevIgnore = data['ignoreAutoDns']?.toString() ?? 'no';
+            final device = data['device']?.toString() ?? '';
+            final modRes = await Process.run(
+              'nmcli',
+              [
+                'connection',
+                'modify',
+                uuid,
+                'ipv4.dns',
+                prevDns,
+                'ipv4.ignore-auto-dns',
+                prevIgnore.isEmpty ? 'no' : prevIgnore,
+              ],
+            ).timeout(const Duration(seconds: 5));
+            if (modRes.exitCode == 0) {
+              anyRestored = true;
+              if (device.isNotEmpty) {
+                await Process.run(
+                  'nmcli',
+                  ['device', 'reapply', device],
+                ).timeout(const Duration(seconds: 5));
+              }
+            }
+          }
+        }
+        try {
+          await backupFile.delete();
+        } catch (_) {}
+        if (anyRestored) {
+          logStructured(
+            'Системный DNS Linux восстановлен',
+            tag: 'Network',
+            category: LogCategory.network,
+          );
+        }
+      }
+    } catch (e) {
+      logStructured(
+        'Не удалось изменить системный DNS Linux',
         level: LogLevel.warn,
         tag: 'Network',
         category: LogCategory.network,

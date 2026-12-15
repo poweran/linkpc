@@ -104,10 +104,10 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     try? userTask.run()
     userTask.waitUntilExit()
 
-    restoreTunDnsIfNeeded()
+    restoreSystemDnsIfNeeded()
   }
 
-  private func restoreTunDnsIfNeeded() {
+  private func restoreSystemDnsIfNeeded() {
     let supportBase = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
     let bundleId = Bundle.main.bundleIdentifier ?? "net.linkpc.client"
     let backupUrl = supportBase?
@@ -140,6 +140,12 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       flushTask.arguments = ["-flushcache"]
       try? flushTask.run()
       flushTask.waitUntilExit()
+
+      let mdnsTask = Process()
+      mdnsTask.launchPath = "/usr/bin/sudo"
+      mdnsTask.arguments = ["-n", "/usr/bin/killall", "-HUP", "mDNSResponder"]
+      try? mdnsTask.run()
+      mdnsTask.waitUntilExit()
     }
   }
 
