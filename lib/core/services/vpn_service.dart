@@ -8,7 +8,9 @@ import 'package:path_provider/path_provider.dart';
 import '../constants/app_constants.dart';
 import '../models/log_entry.dart';
 import '../models/traffic_stats.dart';
+import '../models/user_profile.dart';
 import '../models/vpn_state.dart';
+import 'api_service.dart';
 import 'log_service.dart';
 import 'storage_service.dart';
 
@@ -37,6 +39,136 @@ class VpnService {
   static bool _pendingAutoConnect = false;
   static Future<void> Function(Uri uri)? onExternalDeepLink;
 
+  static const Set<String> _nonProxyOutboundTypes = {'direct', 'block', 'dns'};
+  static UserProfile? _blockedProfile;
+  static StreamSubscription<LogEntry>? _watchdogLogSub;
+  static Timer? _subscriptionPollTimer;
+  static final List<DateTime> _recentTransportErrorTimestamps = <DateTime>[];
+  static bool _isVerifyingSubscription = false;
+  static DateTime? _lastSubscriptionVerifyAt;
+  static String? _lastLoggedBlockSignature;
+
+  static UserProfile? get blockedProfile => _blockedProfile;
+
+  static bool isProxyOutboundMap(Map<dynamic, dynamic> ob) {
+    final type = ob['type']?.toString().trim().toLowerCase() ?? '';
+    return type.isNotEmpty && !_nonProxyOutboundTypes.contains(type);
+  }
+
+  static bool hasUsableProxyOutboundInMap(Map<dynamic, dynamic> decoded) {
+    final outbounds = decoded['outbounds'];
+    if (outbounds is! List) return false;
+    return outbounds.any((ob) => ob is Map && isProxyOutboundMap(ob));
+  }
+
+  static bool hasUsableProxyOutbound(String rawConfig) {
+    if (rawConfig.trim().isEmpty) return false;
+    try {
+      final decoded = json.decode(rawConfig);
+      if (decoded is! Map) return false;
+      return hasUsableProxyOutboundInMap(decoded);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> onSubscriptionBlocked(UserProfile profile) async {
+    _blockedProfile = profile;
+    final sig = '${profile.token}:${profile.issue.name}';
+    if (_lastLoggedBlockSignature != sig) {
+      _lastLoggedBlockSignature = sig;
+      logStructured(
+        '${profile.blockTitle}: ${profile.blockMessage}',
+        level: LogLevel.error,
+        tag: 'Subscription',
+        category: LogCategory.service,
+        fields: {
+          'client': profile.clientName,
+          'issue': profile.issue.name,
+        },
+      );
+    }
+
+    if (_currentStatus == VpnStatus.connected ||
+        _currentStatus == VpnStatus.connecting) {
+      await stopTunnel(setErrorState: true);
+    } else if (_currentStatus != VpnStatus.error) {
+      _setStatus(VpnStatus.error);
+    }
+  }
+
+  static void onSubscriptionActive() {
+    final wasBlocked = _blockedProfile != null;
+    _blockedProfile = null;
+    _lastLoggedBlockSignature = null;
+    _recentTransportErrorTimestamps.clear();
+    if (wasBlocked && _currentStatus == VpnStatus.error) {
+      _setStatus(VpnStatus.disconnected);
+    }
+  }
+
+  static Future<UserProfile?> verifyActiveSubscription({bool force = false}) async {
+    if (_isVerifyingSubscription) return null;
+    final token = StorageService.getToken();
+    if (token == null || token.isEmpty) return null;
+
+    final now = DateTime.now();
+    if (!force &&
+        _lastSubscriptionVerifyAt != null &&
+        now.difference(_lastSubscriptionVerifyAt!) <
+            const Duration(seconds: 15)) {
+      return null;
+    }
+
+    _isVerifyingSubscription = true;
+    _lastSubscriptionVerifyAt = now;
+    try {
+      return await ApiService.fetchProfile(token);
+    } catch (_) {
+      return null;
+    } finally {
+      _isVerifyingSubscription = false;
+    }
+  }
+
+  static bool _isUpstreamTransportFailureLog(LogEntry entry) {
+    final msg = entry.message.toLowerCase();
+    if (msg.contains('clientconn.close') ||
+        msg.contains('invalid request user id') ||
+        msg.contains('bad status code')) {
+      return true;
+    }
+    if (entry.level == LogLevel.error &&
+        (msg.contains('vless') ||
+            msg.contains('httpupgrade') ||
+            msg.contains('h2mux') ||
+            (msg.contains('unexpected eof') && msg.contains('outbound')))) {
+      return true;
+    }
+    return false;
+  }
+
+  static void _onWatchdogLogEntry(LogEntry entry) {
+    if (_currentStatus != VpnStatus.connected) return;
+    if (_connectedTimestamp != null &&
+        DateTime.now().difference(_connectedTimestamp!) <
+            const Duration(seconds: 2)) {
+      return;
+    }
+    if (!_isUpstreamTransportFailureLog(entry)) return;
+
+    final now = DateTime.now();
+    _recentTransportErrorTimestamps.removeWhere(
+      (ts) => now.difference(ts) > const Duration(seconds: 10),
+    );
+    _recentTransportErrorTimestamps.add(now);
+
+    if (_recentTransportErrorTimestamps.length >= 3) {
+      _recentTransportErrorTimestamps.clear();
+      unawaited(verifyActiveSubscription());
+    }
+  }
+
   static void markPendingAutoConnect() {
     _pendingAutoConnect = true;
   }
@@ -61,6 +193,7 @@ class VpnService {
 
   static void init() {
     LogService.init();
+    _watchdogLogSub ??= LogService.stream.listen(_onWatchdogLogEntry);
     if (Platform.isAndroid || Platform.isIOS) {
       _eventChannel.receiveBroadcastStream().listen(
         (dynamic event) {
@@ -104,8 +237,16 @@ class VpnService {
     final action = call.arguments?.toString() ?? '';
     switch (action) {
       case 'connect':
-        final config = StorageService.getCachedConfig();
-        if (config != null && config.isNotEmpty) {
+        var config = StorageService.getCachedConfig();
+        if (_blockedProfile != null ||
+            config == null ||
+            !hasUsableProxyOutbound(config)) {
+          final prof = await verifyActiveSubscription(force: true);
+          config = (prof != null && !prof.isBlocked)
+              ? prof.rawSingboxConfig
+              : null;
+        }
+        if (config != null && hasUsableProxyOutbound(config)) {
           await startTunnel(config, routingMode: StorageService.getRoutingMode());
         } else {
           try {
@@ -117,11 +258,24 @@ class VpnService {
         await stopTunnel();
         break;
       case 'reconnect':
-        final config = StorageService.getCachedConfig();
-        if (config != null && config.isNotEmpty) {
+        var config = StorageService.getCachedConfig();
+        if (_blockedProfile != null ||
+            config == null ||
+            !hasUsableProxyOutbound(config)) {
+          final prof = await verifyActiveSubscription(force: true);
+          config = (prof != null && !prof.isBlocked)
+              ? prof.rawSingboxConfig
+              : null;
+        }
+        if (config != null && hasUsableProxyOutbound(config)) {
           await stopTunnel();
           await Future.delayed(const Duration(milliseconds: 350));
           await startTunnel(config, routingMode: StorageService.getRoutingMode());
+        } else {
+          await stopTunnel(setErrorState: _blockedProfile != null);
+          try {
+            await _activeDesktopTrayChannel?.invokeMethod('showWindow');
+          } catch (_) {}
         }
         break;
       case 'quit':
@@ -165,6 +319,12 @@ class VpnService {
         final connectedTimeMs = (event['connected_time'] as num?)?.toInt();
         final isSync = event['sync'] == true;
         final parsed = _parseStatus(stateStr);
+        if (parsed == VpnStatus.disconnected && _blockedProfile != null) {
+          if (_currentStatus != VpnStatus.error) {
+            _setStatus(VpnStatus.error);
+          }
+          return;
+        }
         if (isSync) {
           if (parsed == VpnStatus.disconnected && _currentStatus == VpnStatus.error) {
             return;
@@ -293,12 +453,21 @@ class VpnService {
       } else {
         _connectedTimestamp ??= DateTime.now();
       }
+      _recentTransportErrorTimestamps.clear();
+      _subscriptionPollTimer?.cancel();
+      _subscriptionPollTimer = Timer.periodic(
+        const Duration(minutes: 3),
+        (_) => unawaited(verifyActiveSubscription()),
+      );
       final duration = _connectedTimestamp != null
           ? DateTime.now().difference(_connectedTimestamp!)
           : Duration.zero;
       _currentTraffic = _currentTraffic.copyWith(sessionDuration: duration);
       _trafficController.add(_currentTraffic);
     } else if (s == VpnStatus.connecting) {
+      _subscriptionPollTimer?.cancel();
+      _subscriptionPollTimer = null;
+      _recentTransportErrorTimestamps.clear();
       _connectedTimestamp = null;
       _stopDesktopTelemetry();
       _lastTotalDown = 0;
@@ -309,6 +478,9 @@ class VpnService {
       _currentTraffic = TrafficStats.empty();
       _trafficController.add(_currentTraffic);
     } else if (s == VpnStatus.disconnected || s == VpnStatus.error) {
+      _subscriptionPollTimer?.cancel();
+      _subscriptionPollTimer = null;
+      _recentTransportErrorTimestamps.clear();
       _connectedTimestamp = null;
       _stopDesktopTelemetry();
       _lastTotalDown = 0;
@@ -761,6 +933,23 @@ class VpnService {
         "action": "predefined",
         "rcode": "NOERROR",
       });
+
+      final panelHost =
+          Uri.tryParse(AppConstants.defaultBaseUrl)?.host ?? 'vless.linkpc.net';
+      if (directDnsTag != null && panelHost.isNotEmpty) {
+        final hasPanelDnsRule = dnsRules.any((r) =>
+            r is Map &&
+            r['server'] == directDnsTag &&
+            r['domain'] is List &&
+            (r['domain'] as List).contains(panelHost));
+        if (!hasPanelDnsRule) {
+          dnsRules.insert(probeInsertIdx + 1, {
+            "domain": [panelHost],
+            "server": directDnsTag,
+          });
+        }
+      }
+
       dns['rules'] = dnsRules;
       map['dns'] = dns;
 
@@ -832,6 +1021,21 @@ class VpnService {
 
       // Insert direct routing rules right after DoT rejection (before any catch-all proxy rules)
       int directInsertIdx = dotInsertIdx + 1;
+
+      // Always allow direct access to the subscription panel host so quota/expiration checks work even if tunnel fails
+      if (panelHost.isNotEmpty) {
+        final hasPanelRouteRule = rules.any((r) =>
+            r is Map &&
+            r['outbound'] == 'direct' &&
+            r['domain'] is List &&
+            (r['domain'] as List).contains(panelHost));
+        if (!hasPanelRouteRule) {
+          rules.insert(directInsertIdx++, {
+            "domain": [panelHost],
+            "outbound": "direct"
+          });
+        }
+      }
 
       // Ensure direct DNS IP bypasses the tunnel directly
       if (directDnsIp != null) {
@@ -1184,6 +1388,21 @@ class VpnService {
   static Future<void> startTunnel(String rawConfig, {required String routingMode}) async {
     if (_currentStatus.isBusy || _currentStatus.isConnected) return;
 
+    if (!hasUsableProxyOutbound(rawConfig)) {
+      final reason = _blockedProfile != null && _blockedProfile!.blockMessage.isNotEmpty
+          ? '${_blockedProfile!.blockTitle}: ${_blockedProfile!.blockMessage}'
+          : 'Конфигурация подписки не содержит активного прокси-узла (подписка отключена или лимит исчерпан).';
+      logStructured(
+        reason,
+        level: LogLevel.error,
+        tag: 'Subscription',
+        category: LogCategory.service,
+      );
+      _setStatus(VpnStatus.error);
+      return;
+    }
+
+    _blockedProfile = null;
     _setStatus(VpnStatus.connecting);
     final desktopMode = StorageService.getDesktopMode();
     final isTun = desktopMode == AppConstants.desktopModeTun;
@@ -1787,13 +2006,26 @@ class VpnService {
   }
 
   /// Stop VPN Tunnel
-  static Future<void> stopTunnel() async {
-    if (_currentStatus == VpnStatus.disconnected) return;
+  static Future<void> stopTunnel({bool setErrorState = false}) async {
+    if (!setErrorState) {
+      _blockedProfile = null;
+    }
+    if (_currentStatus == VpnStatus.disconnected ||
+        (_currentStatus == VpnStatus.error && setErrorState)) {
+      return;
+    }
+    if (_currentStatus == VpnStatus.error && !setErrorState) {
+      _setStatus(VpnStatus.disconnected);
+      return;
+    }
 
     _setStatus(VpnStatus.disconnecting);
     _stopDesktopTelemetry();
     logStructured(
-      'Остановка сетевого шлюза linkpc...',
+      setErrorState
+          ? 'Автоматическая остановка шлюза linkpc (подписка неактивна)...'
+          : 'Остановка сетевого шлюза linkpc...',
+      level: setErrorState ? LogLevel.warn : LogLevel.info,
       tag: 'Service',
       category: LogCategory.service,
     );
@@ -1820,9 +2052,12 @@ class VpnService {
       } catch (_) {}
     }
 
-    _setStatus(VpnStatus.disconnected);
+    _setStatus(setErrorState ? VpnStatus.error : VpnStatus.disconnected);
     logStructured(
-      'Шлюз отключен. Трафик возвращен в стандартный сетевой интерфейс.',
+      setErrorState
+          ? 'Шлюз остановлен из-за ограничения подписки. Сетевые настройки восстановлены.'
+          : 'Шлюз отключен. Трафик возвращен в стандартный сетевой интерфейс.',
+      level: setErrorState ? LogLevel.warn : LogLevel.info,
       tag: 'Service',
       category: LogCategory.service,
     );

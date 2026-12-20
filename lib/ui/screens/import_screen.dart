@@ -52,7 +52,7 @@ class _ImportScreenState extends State<ImportScreen> {
 
     try {
       final token = ApiService.normalizeToken(raw);
-      await ApiService.fetchProfile(token);
+      await ApiService.fetchProfile(token, rejectNotFound: true);
       await StorageService.saveToken(token);
 
       if (mounted) {
@@ -60,9 +60,10 @@ class _ImportScreenState extends State<ImportScreen> {
       }
     } catch (e) {
       if (mounted) {
+        final cleaned = e.toString().replaceFirst('Exception: ', '');
         setState(() {
           _isLoading = false;
-          _errorMessage = 'Не удалось загрузить профиль: $e';
+          _errorMessage = 'Не удалось загрузить профиль: $cleaned';
         });
       }
     }

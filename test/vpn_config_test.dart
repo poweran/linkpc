@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkpc/core/constants/app_constants.dart';
+import 'package:linkpc/core/models/user_profile.dart';
+import 'package:linkpc/core/services/api_service.dart';
 import 'package:linkpc/core/services/vpn_service.dart';
 
 void main() {
@@ -455,6 +457,166 @@ void main() {
       expect(restoreScript.contains('Clear-DnsClientCache'), isTrue);
       expect(restoreScript.contains('LINKPC_DNS_BACKUP_PATH'), isTrue);
       expect(restoreScript.contains('-AsHashtable'), isFalse);
+    });
+
+    test('always ensures direct DNS and route bypass for subscription panel host in Full Tunnel', () {
+      final raw = jsonEncode({
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'udp', 'server': '1.1.1.1', 'detour': 'proxy'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '8.8.8.8'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [
+          {'tag': 'proxy', 'type': 'vless'},
+          {'tag': 'direct', 'type': 'direct'},
+        ],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeAll),
+      ) as Map<String, dynamic>;
+
+      final dnsRules = (prepared['dns']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        dnsRules.any((r) =>
+            r['server'] == 'dns-direct' &&
+            r['domain'] is List &&
+            (r['domain'] as List).contains('vless.linkpc.net')),
+        isTrue,
+      );
+
+      final routeRules = (prepared['route']['rules'] as List).cast<Map<String, dynamic>>();
+      expect(
+        routeRules.any((r) =>
+            r['outbound'] == 'direct' &&
+            r['domain'] is List &&
+            (r['domain'] as List).contains('vless.linkpc.net')),
+        isTrue,
+      );
+    });
+  });
+
+  group('Subscription quota, expiration, and suspension detection', () {
+    test('detects traffic exhaustion and preserves real client name from Profile-Title', () {
+      final disabledBody = jsonEncode({
+        'version': 1,
+        'outbounds': [
+          {'type': 'block', 'tag': 'block'},
+        ],
+      });
+
+      expect(VpnService.hasUsableProxyOutbound(disabledBody), isFalse);
+
+      final profile = ApiService.parseSubscriptionResponse(
+        token: 'a741eb322c3895821c5abdd4fe78b7b4',
+        statusCode: 200,
+        body: disabledBody,
+        headers: {
+          'Subscription-Userinfo':
+              'upload=39228193999; download=175520753995; total=214748364800; expire=1798142833',
+          'Profile-Title': 'VLESS - Infinity',
+        },
+        now: DateTime(2026, 12, 20, 13, 15),
+      );
+
+      expect(profile.isBlocked, isTrue);
+      expect(profile.isTrafficExhausted, isTrue);
+      expect(profile.issue, SubscriptionIssue.trafficExhausted);
+      expect(profile.clientName, 'Infinity');
+      expect(profile.remainingGb, 0.0);
+      expect(profile.rawSingboxConfig, isEmpty);
+      expect(profile.blockTitle, 'ЛИМИТ ТРАФИКА ИСЧЕРПАН');
+    });
+
+    test('detects expired and admin-disabled subscriptions distinctly', () {
+      final disabledBody = jsonEncode({
+        'version': 1,
+        'outbounds': [
+          {'type': 'block', 'tag': 'block'},
+        ],
+      });
+
+      final expired = ApiService.parseSubscriptionResponse(
+        token: 'tok1',
+        statusCode: 200,
+        body: disabledBody,
+        headers: {
+          'subscription-userinfo':
+              'upload=1024; download=2048; total=107374182400; expire=1700000000',
+          'profile-title': 'base64:${base64.encode(utf8.encode('VLESS - Клиент'))}',
+        },
+        now: DateTime(2026, 12, 20),
+      );
+      expect(expired.isBlocked, isTrue);
+      expect(expired.isExpired, isTrue);
+      expect(expired.issue, SubscriptionIssue.expired);
+      expect(expired.clientName, 'Клиент');
+      expect(expired.blockTitle, 'СРОК ПОДПИСКИ ИСТЕК');
+
+      final suspended = ApiService.parseSubscriptionResponse(
+        token: 'tok2',
+        statusCode: 200,
+        body: disabledBody,
+        headers: {
+          'subscription-userinfo':
+              'upload=1024; download=2048; total=107374182400; expire=1893456000',
+          'profile-title': 'VLESS - TestUser',
+        },
+        now: DateTime(2026, 12, 20),
+      );
+      expect(suspended.isBlocked, isTrue);
+      expect(suspended.isTrafficExhausted, isFalse);
+      expect(suspended.isExpired, isFalse);
+      expect(suspended.issue, SubscriptionIssue.disabled);
+      expect(suspended.blockTitle, 'ПОДПИСКА ПРИОСТАНОВЛЕНА');
+    });
+
+    test('handles unlimited active subscription and deleted 404 subscription', () {
+      final activeBody = jsonEncode({
+        'outbounds': [
+          {'type': 'vless', 'tag': 'Infinity - XHTTP'},
+          {'type': 'direct', 'tag': 'direct'},
+        ],
+      });
+
+      expect(VpnService.hasUsableProxyOutbound(activeBody), isTrue);
+
+      final unlimited = ApiService.parseSubscriptionResponse(
+        token: 'tok3',
+        statusCode: 200,
+        body: activeBody,
+        headers: {
+          'subscription-userinfo': 'upload=1073741824; download=2147483648; expire=2147483647',
+        },
+        now: DateTime(2026, 12, 20),
+      );
+      expect(unlimited.isBlocked, isFalse);
+      expect(unlimited.hasTrafficLimit, isFalse);
+      expect(unlimited.expiresAt, isNull);
+      expect(unlimited.rawSingboxConfig, activeBody);
+
+      final notFound = ApiService.parseSubscriptionResponse(
+        token: 'tok4',
+        statusCode: 404,
+        body: 'Subscription not found',
+        headers: const {},
+      );
+      expect(notFound.isBlocked, isTrue);
+      expect(notFound.issue, SubscriptionIssue.notFound);
+
+      expect(
+        () => ApiService.parseSubscriptionResponse(
+          token: 'tok4',
+          statusCode: 404,
+          body: 'Subscription not found',
+          headers: const {},
+          rejectNotFound: true,
+        ),
+        throwsException,
+      );
     });
   });
 }

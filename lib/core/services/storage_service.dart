@@ -66,6 +66,10 @@ class StorageService {
     await _prefs?.setString(AppConstants.prefCachedConfig, jsonConfig);
   }
 
+  static Future<void> clearCachedConfig() async {
+    await _prefs?.remove(AppConstants.prefCachedConfig);
+  }
+
   static String getDesktopMode() {
     return _prefs?.getString(AppConstants.prefDesktopMode) ?? AppConstants.desktopModeTun;
   }

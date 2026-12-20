@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../../app.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
@@ -80,6 +81,7 @@ class _HomeScreenState extends State<HomeScreen>
   Timer? _pingTimer;
   bool _isPingRunning = false;
   bool _isSpeedTestRunning = false;
+  int _consecutivePingFailures = 0;
 
   // Measurement condition triggers:
   // 1. Window is active (foreground, focused, not hidden or minimized)
@@ -134,6 +136,7 @@ class _HomeScreenState extends State<HomeScreen>
       if (isActive) {
         _loadNativeMiniLogs();
         UpdateService.onAppResumed();
+        unawaited(VpnService.verifyActiveSubscription());
       }
     }
   }
@@ -275,8 +278,10 @@ class _HomeScreenState extends State<HomeScreen>
         setState(() => _status = status);
         PingService.resetClient();
         if (status.isConnected) {
+          _consecutivePingFailures = 0;
           _onMeasurementConditionsChanged();
         } else {
+          _consecutivePingFailures = 0;
           _stopPingTimer();
           _cancelAndCloseConnections();
           setState(() {
@@ -318,7 +323,7 @@ class _HomeScreenState extends State<HomeScreen>
     final pendingTunConnect = VpnService.consumePendingAutoConnect();
     if (pendingTunConnect && _status == VpnStatus.disconnected) {
       final cached = StorageService.getCachedConfig();
-      if (cached != null && cached.isNotEmpty) {
+      if (cached != null && VpnService.hasUsableProxyOutbound(cached)) {
         unawaited(VpnService.startTunnel(cached, routingMode: _routingMode));
       }
     }
@@ -330,8 +335,9 @@ class _HomeScreenState extends State<HomeScreen>
       _startPingTimer();
     }
 
-    // Auto-connect if enabled
-    if ((StorageService.getAutoConnect() || pendingTunConnect) &&
+    // Auto-connect if enabled and subscription is active
+    if (!_profile.isBlocked &&
+        (StorageService.getAutoConnect() || pendingTunConnect) &&
         _status == VpnStatus.disconnected) {
       _toggleVpn();
     }
@@ -349,18 +355,65 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
+  Future<void> _openCabinet() async {
+    final uri = Uri.parse(AppConstants.webCabinetUrl);
+    try {
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      }
+    } catch (_) {}
+  }
+
+  void _showBlockedSubscriptionSnackBar(UserProfile prof) {
+    if (!mounted || !prof.isBlocked) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        backgroundColor: AppColors.error,
+        duration: const Duration(seconds: 5),
+        content: Text(
+          '${prof.blockTitle}: ${prof.blockMessage}',
+          style: const TextStyle(color: Colors.white, fontSize: 12),
+        ),
+        action: SnackBarAction(
+          label: prof.issue == SubscriptionIssue.notFound ? 'ИМПОРТ' : 'КАБИНЕТ',
+          textColor: Colors.white,
+          onPressed: prof.issue == SubscriptionIssue.notFound
+              ? _openImportModal
+              : _openCabinet,
+        ),
+      ),
+    );
+  }
+
   Future<void> _refreshPing() async {
     if (_isPingRunning || _isSpeedTestRunning || !_shouldMeasure) return;
     _isPingRunning = true;
     try {
       final res = await PingService.measureLatencyAndJitter(probeCount: 3);
-      if (mounted && _shouldMeasure && res != null) {
+      if (!mounted || !_shouldMeasure) return;
+      if (res != null) {
+        _consecutivePingFailures = 0;
         setState(() {
           _downPingMs = res.downLatencyMs;
           _downJitterMs = res.downJitterMs;
           _upPingMs = res.upLatencyMs;
           _upJitterMs = res.upJitterMs;
         });
+      } else {
+        _consecutivePingFailures++;
+        if (_consecutivePingFailures >= 2) {
+          if (_downPingMs != null || _upPingMs != null) {
+            setState(() {
+              _downPingMs = null;
+              _downJitterMs = null;
+              _upPingMs = null;
+              _upJitterMs = null;
+            });
+          }
+          unawaited(VpnService.verifyActiveSubscription());
+        }
       }
     } finally {
       _isPingRunning = false;
@@ -381,6 +434,12 @@ class _HomeScreenState extends State<HomeScreen>
           _isLoading = false;
           _isProfileRefreshing = false;
         });
+      }
+      if (prof.isBlocked) {
+        if (manual) {
+          _showBlockedSubscriptionSnackBar(prof);
+        }
+        return;
       }
       if (manual) {
         VpnService.logStructured(
@@ -417,7 +476,10 @@ class _HomeScreenState extends State<HomeScreen>
         fields: {'error': e.toString()},
       );
       final cached = StorageService.getCachedConfig();
-      if (cached != null && _profile.rawSingboxConfig.isEmpty) {
+      if (cached != null &&
+          VpnService.hasUsableProxyOutbound(cached) &&
+          _profile.rawSingboxConfig.isEmpty &&
+          !_profile.isBlocked) {
         if (mounted) {
           setState(() {
             _profile = UserProfile(
@@ -452,9 +514,13 @@ class _HomeScreenState extends State<HomeScreen>
     _isSpeedTestRunning = true;
     _stopPingTimer();
     _isPingRunning = false;
+    bool testFailed = false;
     try {
       await SpeedTestService.runTest(
         onProgress: (progress) {
+          if (!progress.isRunning && progress.phase == SpeedTestPhase.failed) {
+            testFailed = true;
+          }
           if (mounted) {
             setState(() {
               _speedTestProgress = progress;
@@ -476,6 +542,9 @@ class _HomeScreenState extends State<HomeScreen>
       );
     } finally {
       _isSpeedTestRunning = false;
+      if (testFailed && _status.isConnected) {
+        unawaited(VpnService.verifyActiveSubscription());
+      }
       if (mounted && _shouldMeasure) {
         _startPingTimer();
       }
@@ -483,19 +552,57 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _toggleVpn() async {
-    if (_profile.rawSingboxConfig.isEmpty && StorageService.getCachedConfig() == null) {
+    if (_status.isConnected) {
+      await VpnService.stopTunnel();
+      return;
+    }
+    if (_status.isBusy) return;
+
+    final token = StorageService.getToken();
+    final cached = StorageService.getCachedConfig();
+    final hasToken = token != null && token.isNotEmpty;
+
+    if (!hasToken &&
+        !VpnService.hasUsableProxyOutbound(_profile.rawSingboxConfig) &&
+        (cached == null || !VpnService.hasUsableProxyOutbound(cached))) {
       _openImportModal();
       return;
     }
 
-    if (_status.isConnected) {
-      await VpnService.stopTunnel();
-    } else if (_status == VpnStatus.disconnected || _status == VpnStatus.error) {
-      final config = _profile.rawSingboxConfig.isNotEmpty
-          ? _profile.rawSingboxConfig
-          : StorageService.getCachedConfig()!;
-      await VpnService.startTunnel(config, routingMode: _routingMode);
+    if (_profile.isBlocked ||
+        (!VpnService.hasUsableProxyOutbound(_profile.rawSingboxConfig) &&
+            (cached == null || !VpnService.hasUsableProxyOutbound(cached)))) {
+      if (hasToken) {
+        await _loadProfile(token);
+      }
+      if (_profile.isBlocked) {
+        await VpnService.onSubscriptionBlocked(_profile);
+        _showBlockedSubscriptionSnackBar(_profile);
+        return;
+      }
     }
+
+    final config = VpnService.hasUsableProxyOutbound(_profile.rawSingboxConfig)
+        ? _profile.rawSingboxConfig
+        : StorageService.getCachedConfig();
+
+    if (config == null || !VpnService.hasUsableProxyOutbound(config)) {
+      if (!hasToken) {
+        _openImportModal();
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось получить рабочую конфигурацию подписки. Проверьте соединение и обновите профиль.',
+            ),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+      return;
+    }
+
+    await VpnService.startTunnel(config, routingMode: _routingMode);
   }
 
   void _openImportModal() async {
@@ -544,19 +651,23 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   Widget build(BuildContext context) {
     final isConnected = _status.isConnected;
+    final isBlocked = !isConnected && _profile.isBlocked;
     final isHomeActive = _isWindowActive && _isRouteActive;
     final statusColor = isConnected
         ? AppColors.neonEmerald
         : (_status.isBusy
             ? AppColors.cyberCyan
-            : (_status.isError ? AppColors.error : AppColors.textMuted));
+            : ((_status.isError || isBlocked)
+                ? AppColors.error
+                : AppColors.textMuted));
+    final statusLabel = isBlocked ? _profile.blockTitle : _status.label;
 
     return Scaffold(
       backgroundColor: AppColors.background,
       body: TickerMode(
         enabled: isHomeActive,
         child: MultidimensionalSpace(
-          status: _status,
+          status: isBlocked ? VpnStatus.error : _status,
           trafficBytesPerSec: isConnected ? (_traffic.downloadSpeedBytesPerSec + _traffic.uploadSpeedBytesPerSec) : 0,
           pingMs: _pingMs,
           child: SafeArea(
@@ -571,9 +682,12 @@ class _HomeScreenState extends State<HomeScreen>
                       ? (_routingMode == AppConstants.routeModeSmart
                           ? 'Умный маршрут • РФ напрямую'
                           : 'Полный туннель • Весь трафик')
-                      : 'Шлюз готов к подключению',
+                      : (isBlocked
+                          ? '${_profile.blockTitle} • Туннель остановлен'
+                          : 'Шлюз готов к подключению'),
                 ),
 
+                if (_profile.isBlocked) _buildSubscriptionBlockedBanner(),
                 if (_shouldShowUpdateBanner()) _buildUpdateBanner(),
 
                 // Scrollable Main Content
@@ -594,7 +708,7 @@ class _HomeScreenState extends State<HomeScreen>
                         // Central Glowing Power Button
                         Center(
                           child: ConnectPowerButton(
-                            status: _status,
+                            status: isBlocked ? VpnStatus.error : _status,
                             trafficBytesPerSec: isConnected
                                 ? (_traffic.downloadSpeedBytesPerSec + _traffic.uploadSpeedBytesPerSec)
                                 : 0,
@@ -607,7 +721,8 @@ class _HomeScreenState extends State<HomeScreen>
 
                         // Status Label & Routing Mode Badge
                         Text(
-                          _status.label,
+                          statusLabel,
+                          textAlign: TextAlign.center,
                           style: TextStyle(
                             color: statusColor,
                             fontSize: 14.5,
@@ -615,7 +730,7 @@ class _HomeScreenState extends State<HomeScreen>
                             fontFamily: 'monospace',
                             letterSpacing: 1.2,
                             shadows: [
-                              if (isConnected || _status.isBusy || _status.isError)
+                              if (isConnected || _status.isBusy || _status.isError || isBlocked)
                                 Shadow(
                                   color: statusColor.withOpacity(0.55),
                                   blurRadius: 10,
@@ -860,6 +975,120 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSubscriptionBlockedBanner() {
+    final token = StorageService.getToken();
+    final hasToken = token != null && token.isNotEmpty;
+    IconData icon;
+    switch (_profile.issue) {
+      case SubscriptionIssue.trafficExhausted:
+        icon = Icons.data_usage_rounded;
+        break;
+      case SubscriptionIssue.expired:
+        icon = Icons.event_busy_rounded;
+        break;
+      case SubscriptionIssue.disabled:
+        icon = Icons.block_rounded;
+        break;
+      case SubscriptionIssue.notFound:
+        icon = Icons.key_off_rounded;
+        break;
+      case SubscriptionIssue.none:
+        icon = Icons.warning_amber_rounded;
+        break;
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.error.withOpacity(0.11),
+        border: Border(
+          bottom: BorderSide(color: AppColors.error.withOpacity(0.6), width: 1.2),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: AppColors.error, size: 17),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _profile.blockTitle,
+                  style: const TextStyle(
+                    color: AppColors.error,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w900,
+                    fontFamily: 'monospace',
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: _profile.issue == SubscriptionIssue.notFound
+                    ? _openImportModal
+                    : _openCabinet,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: AppColors.error.withOpacity(0.2),
+                    border: Border.all(color: AppColors.error),
+                  ),
+                  child: Text(
+                    _profile.issue == SubscriptionIssue.notFound
+                        ? 'СМЕНИТЬ КЛЮЧ'
+                        : 'КАБИНЕТ',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+              ),
+              if (hasToken) ...[
+                const SizedBox(width: 6),
+                InkWell(
+                  onTap: _isProfileRefreshing
+                      ? null
+                      : () => _loadProfile(token, manual: true),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: AppColors.cyberCyan.withOpacity(0.12),
+                      border: Border.all(color: AppColors.cyberCyan.withOpacity(0.7)),
+                    ),
+                    child: Text(
+                      _isProfileRefreshing ? '...' : 'ПРОВЕРИТЬ',
+                      style: const TextStyle(
+                        color: AppColors.cyberCyan,
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            _profile.blockMessage,
+            style: const TextStyle(
+              color: AppColors.textSecondary,
+              fontSize: 10.5,
+              height: 1.35,
+              fontFamily: 'monospace',
+            ),
           ),
         ],
       ),
@@ -1637,6 +1866,10 @@ class _HomeScreenState extends State<HomeScreen>
   Widget _buildSubscriptionCard() {
     final token = StorageService.getToken();
     final hasToken = token != null && token.isNotEmpty;
+    final isBlocked = _profile.isBlocked;
+    final badgeColor = isBlocked
+        ? AppColors.error
+        : (hasToken ? AppColors.neonEmerald : AppColors.textMuted);
 
     return CyberCard(
       child: Column(
@@ -1645,20 +1878,47 @@ class _HomeScreenState extends State<HomeScreen>
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  const Icon(Icons.shield_outlined, color: AppColors.cyberCyan, size: 16),
-                  const SizedBox(width: 6),
-                  Text(
-                    _profile.clientName.toUpperCase(),
-                    style: const TextStyle(
-                      color: AppColors.textPrimary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      fontFamily: 'monospace',
+              Expanded(
+                child: Row(
+                  children: [
+                    Icon(
+                      isBlocked ? Icons.gpp_bad_outlined : Icons.shield_outlined,
+                      color: isBlocked ? AppColors.error : AppColors.cyberCyan,
+                      size: 16,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        _profile.clientName.toUpperCase(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppColors.textPrimary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: badgeColor.withOpacity(0.14),
+                        border: Border.all(color: badgeColor.withOpacity(0.65), width: 0.8),
+                      ),
+                      child: Text(
+                        _profile.statusBadgeText,
+                        style: TextStyle(
+                          color: badgeColor,
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
               InkWell(
                 onTap: _isProfileRefreshing
@@ -1709,17 +1969,18 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               Text(
                 'ТАРИФ: ${_profile.planName}',
-                style: const TextStyle(
-                  color: AppColors.textSecondary,
+                style: TextStyle(
+                  color: isBlocked ? AppColors.error : AppColors.textSecondary,
                   fontSize: 11,
                   fontFamily: 'monospace',
                 ),
               ),
               Text(
                 'ДО: ${Formatters.formatDate(_profile.expiresAt)}',
-                style: const TextStyle(
-                  color: AppColors.textMuted,
+                style: TextStyle(
+                  color: _profile.isExpired ? AppColors.error : AppColors.textMuted,
                   fontSize: 11,
+                  fontWeight: _profile.isExpired ? FontWeight.bold : FontWeight.normal,
                   fontFamily: 'monospace',
                 ),
               ),
@@ -1732,22 +1993,35 @@ class _HomeScreenState extends State<HomeScreen>
             width: double.infinity,
             decoration: BoxDecoration(
               color: AppColors.voidBlack,
-              border: Border.all(color: AppColors.border),
+              border: Border.all(
+                color: _profile.isTrafficExhausted
+                    ? AppColors.error.withOpacity(0.7)
+                    : AppColors.border,
+              ),
             ),
             child: FractionallySizedBox(
               alignment: Alignment.centerLeft,
-              widthFactor: _profile.usagePercent.clamp(0.0, 1.0),
+              widthFactor: _profile.hasTrafficLimit
+                  ? _profile.usagePercent.clamp(0.0, 1.0)
+                  : (hasToken ? 1.0 : 0.0),
               child: Container(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
-                    colors: [
-                      _profile.usagePercent > 0.85 ? AppColors.warning : AppColors.deepCyan,
-                      _profile.usagePercent > 0.85 ? AppColors.error : AppColors.cyberCyan,
-                    ],
+                    colors: _profile.isTrafficExhausted
+                        ? const [AppColors.error, AppColors.error]
+                        : [
+                            _profile.usagePercent > 0.85 ? AppColors.warning : AppColors.deepCyan,
+                            _profile.usagePercent > 0.85 ? AppColors.error : AppColors.cyberCyan,
+                          ],
                   ),
                   boxShadow: [
                     BoxShadow(
-                      color: (_profile.usagePercent > 0.85 ? AppColors.warning : AppColors.cyberCyan).withOpacity(0.6),
+                      color: (_profile.isTrafficExhausted
+                              ? AppColors.error
+                              : (_profile.usagePercent > 0.85
+                                  ? AppColors.warning
+                                  : AppColors.cyberCyan))
+                          .withOpacity(0.6),
                       blurRadius: 6,
                     ),
                   ],
@@ -1760,16 +2034,24 @@ class _HomeScreenState extends State<HomeScreen>
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                'ОСТАТОК: ${_profile.remainingGb.toStringAsFixed(1)} GB',
-                style: const TextStyle(
-                  color: AppColors.textPrimary,
+                _profile.hasTrafficLimit
+                    ? (_profile.isTrafficExhausted
+                        ? 'ИЗРАСХОДОВАНО: ${_profile.trafficUsedGb.toStringAsFixed(1)} GB (0 GB ОСТАТОК)'
+                        : 'ОСТАТОК: ${_profile.remainingGb.toStringAsFixed(1)} GB')
+                    : 'ИЗРАСХОДОВАНО: ${_profile.trafficUsedGb.toStringAsFixed(1)} GB',
+                style: TextStyle(
+                  color: _profile.isTrafficExhausted
+                      ? AppColors.error
+                      : AppColors.textPrimary,
                   fontSize: 10.5,
                   fontWeight: FontWeight.bold,
                   fontFamily: 'monospace',
                 ),
               ),
               Text(
-                'ЛИМИТ: ${_profile.trafficTotalGb.toStringAsFixed(0)} GB',
+                _profile.hasTrafficLimit
+                    ? 'ЛИМИТ: ${_profile.trafficTotalGb.toStringAsFixed(0)} GB'
+                    : 'ЛИМИТ: БЕЗЛИМИТ',
                 style: const TextStyle(
                   color: AppColors.textMuted,
                   fontSize: 10.5,
