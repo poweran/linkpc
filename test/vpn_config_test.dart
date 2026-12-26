@@ -497,6 +497,44 @@ void main() {
         isTrue,
       );
     });
+
+    test('strips unsupported top-level version and panel metadata fields from sing-box config', () {
+      final raw = jsonEncode({
+        r'$schema': 'https://sing-box.sagernet.org/schema.json',
+        'version': 1,
+        'remarks': 'VLESS - Infinity',
+        'meta': {'panel': 'vless-panel'},
+        'dns': {
+          'servers': [
+            {'tag': 'dns-remote', 'type': 'udp', 'server': '1.1.1.1', 'detour': 'proxy'},
+            {'tag': 'dns-direct', 'type': 'udp', 'server': '8.8.8.8'},
+          ],
+          'rules': [],
+        },
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'type': 'vless',
+            'transport': {'type': 'httpupgrade', 'path': '/xhttp-up'},
+          },
+          {'tag': 'direct', 'type': 'direct'},
+        ],
+        'route': {'rules': []},
+      });
+
+      final prepared = jsonDecode(
+        VpnService.prepareConfig(raw, routingMode: AppConstants.routeModeSmart),
+      ) as Map<String, dynamic>;
+
+      expect(prepared.containsKey('version'), isFalse);
+      expect(prepared.containsKey('remarks'), isFalse);
+      expect(prepared.containsKey('meta'), isFalse);
+      expect(prepared[r'$schema'], 'https://sing-box.sagernet.org/schema.json');
+      expect(prepared['outbounds'], isA<List>());
+      expect(prepared['dns'], isA<Map>());
+      expect(prepared['route'], isA<Map>());
+      expect(prepared['experimental'], isA<Map>());
+    });
   });
 
   group('Subscription quota, expiration, and suspension detection', () {

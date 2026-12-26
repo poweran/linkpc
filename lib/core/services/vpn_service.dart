@@ -680,6 +680,21 @@ class VpnService {
     'ipv6.msftconnecttest.com',
   ];
 
+  static const Set<String> _supportedSingBoxRootKeys = {
+    r'$schema',
+    'log',
+    'dns',
+    'ntp',
+    'certificate',
+    'certificate_providers',
+    'endpoints',
+    'inbounds',
+    'outbounds',
+    'route',
+    'services',
+    'experimental',
+  };
+
   /// Injects inbounds (mixed proxy 2080 + tun) and routing rules into sing-box config
   static String prepareConfig(
     String rawConfig, {
@@ -693,7 +708,14 @@ class VpnService {
     bool? isMobileOverride,
   }) {
     try {
-      final map = json.decode(rawConfig) as Map<String, dynamic>;
+      final decoded = json.decode(rawConfig);
+      if (decoded is! Map) return rawConfig;
+      final map = Map<String, dynamic>.from(decoded);
+
+      // Strip unsupported top-level metadata fields (e.g. "version" injected by subscription panels)
+      // because sing-box config decoder uses DisallowUnknownFields() and fails with:
+      // `decode config: version: json: unknown field "version"`.
+      map.removeWhere((key, _) => !_supportedSingBoxRootKeys.contains(key));
 
       // Enable sing-box log engine for real-time mobile & desktop telemetry
       map['log'] = {
@@ -784,7 +806,9 @@ class VpnService {
       // Ensure DNS servers do not have invalid detour: direct (causes fatal error in sing-box),
       // keep DoH (https) or reliable TCP DNS for non-mux queries, keep UDP over h2mux,
       // and enable expanded DNS cache.
-      final dns = (map['dns'] as Map<String, dynamic>?) ?? {};
+      final dns = map['dns'] is Map
+          ? Map<String, dynamic>.from(map['dns'] as Map)
+          : <String, dynamic>{};
       dns['strategy'] = 'ipv4_only';
       dns['disable_cache'] = false;
       dns['cache_capacity'] ??= 4096;
@@ -953,7 +977,9 @@ class VpnService {
       dns['rules'] = dnsRules;
       map['dns'] = dns;
 
-      final route = (map['route'] as Map<String, dynamic>?) ?? {};
+      final route = map['route'] is Map
+          ? Map<String, dynamic>.from(map['route'] as Map)
+          : <String, dynamic>{};
       route['auto_detect_interface'] = true;
       final defaultResolver = remoteDnsTag ?? directDnsTag;
       if (defaultResolver != null && defaultResolver.isNotEmpty) {
@@ -1146,7 +1172,9 @@ class VpnService {
       map['route'] = route;
 
       // Persist sing-box route/DNS resolution cache (rdrc) across tunnel restarts
-      final experimental = (map['experimental'] as Map<String, dynamic>?) ?? {};
+      final experimental = map['experimental'] is Map
+          ? Map<String, dynamic>.from(map['experimental'] as Map)
+          : <String, dynamic>{};
       final cacheFile = experimental['cache_file'] is Map
           ? Map<String, dynamic>.from(experimental['cache_file'] as Map)
           : <String, dynamic>{};

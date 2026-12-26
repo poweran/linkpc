@@ -32,6 +32,7 @@ import android.util.Log
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.*
+import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -73,6 +74,21 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val KEY_LAST_CONFIG = "last_config"
         private const val KEY_LAST_ROUTING_MODE = "last_routing_mode"
         private const val SYSTEM_DNS_ADDRESS = "8.8.8.8"
+
+        private val SUPPORTED_SINGBOX_ROOT_KEYS = setOf(
+            "\$schema",
+            "log",
+            "dns",
+            "ntp",
+            "certificate",
+            "certificate_providers",
+            "endpoints",
+            "inbounds",
+            "outbounds",
+            "route",
+            "services",
+            "experimental"
+        )
 
         private const val GRAPH_HISTORY_SIZE = 40
         private const val GRAPH_WIDTH_PX = 360
@@ -280,13 +296,14 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 val config = intent.getStringExtra(EXTRA_CONFIG) ?: ""
                 if (config.isBlank()) {
                     VpnEvents.log("Service", "Передан пустой конфиг", level = "error")
-                    stopTunnel()
+                    stopTunnel(isError = true)
                     return START_NOT_STICKY
                 }
 
-                saveSessionMeta(config, activeRoutingMode)
+                val cleanConfig = sanitizeSingBoxConfig(config)
+                saveSessionMeta(cleanConfig, activeRoutingMode)
                 Thread({
-                    startTunnel(config)
+                    startTunnel(cleanConfig)
                 }, "linkpc-tunnel-start").start()
             }
             ACTION_STOP -> {
@@ -402,12 +419,17 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 VpnEvents.log("Network", "Ошибка registerNetworkCallback: ${e.message}")
             }
 
+            val cleanConfig = sanitizeSingBoxConfig(config)
+            if (cleanConfig != activeConfig) {
+                saveSessionMeta(cleanConfig, activeRoutingMode)
+            }
+
             val server = CommandServer(this, this)
             server.start()
             commandServer = server
 
             VpnEvents.log("Core", "Запуск sing-box CommandServer с конфигурацией...")
-            server.startOrReloadService(config, OverrideOptions())
+            server.startOrReloadService(cleanConfig, OverrideOptions())
             isRunning = true
             isStarting = false
             connectedTimeMillis = System.currentTimeMillis()
@@ -430,7 +452,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         } catch (e: Throwable) {
             isStarting = false
             VpnEvents.log("Service", "Критическая ошибка запуска туннеля: ${e.message}", level = "error")
-            stopTunnel()
+            stopTunnel(isError = true)
         }
     }
 
@@ -560,8 +582,32 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lastInterfaceIndex = -1
     }
 
+    private fun sanitizeSingBoxConfig(rawConfig: String): String {
+        return try {
+            val obj = JSONObject(rawConfig)
+            val iter = obj.keys()
+            val unsupportedKeys = mutableListOf<String>()
+            while (iter.hasNext()) {
+                val key = iter.next()
+                if (key !in SUPPORTED_SINGBOX_ROOT_KEYS) {
+                    unsupportedKeys.add(key)
+                }
+            }
+            if (unsupportedKeys.isEmpty()) {
+                rawConfig
+            } else {
+                for (key in unsupportedKeys) {
+                    obj.remove(key)
+                }
+                obj.toString()
+            }
+        } catch (_: Exception) {
+            rawConfig
+        }
+    }
+
     @Synchronized
-    private fun stopTunnel() {
+    private fun stopTunnel(isError: Boolean = false) {
         isPaused = false
         connectedTimeMillis = 0L
         VpnEvents.sendStatus("disconnecting")
@@ -578,7 +624,7 @@ class LinkpcVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
         }
 
-        VpnEvents.sendStatus("disconnected")
+        VpnEvents.sendStatus(if (isError) "error" else "disconnected")
         VpnEvents.log("Service", "Шлюз linkpc полностью остановлен")
         VpnEvents.flushDiskNow()
         stopSelf()
