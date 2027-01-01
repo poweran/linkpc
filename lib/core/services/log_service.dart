@@ -165,6 +165,15 @@ class LogService {
     );
   }
 
+  static Future<void> flush() async {
+    _fileFlushTimer?.cancel();
+    _fileFlushTimer = null;
+    _flushPendingFileWrites();
+    try {
+      await _fileOpChain;
+    } catch (_) {}
+  }
+
   static void _appendEntry(LogEntry entry) {
     _entries.add(entry);
     if (_entries.length > maxEntries) {

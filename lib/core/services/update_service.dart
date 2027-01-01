@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../constants/app_constants.dart';
 import '../models/log_entry.dart';
 import '../models/vpn_state.dart';
+import 'log_service.dart';
 import 'storage_service.dart';
 import 'vpn_service.dart';
 
@@ -115,6 +116,8 @@ class UpdateState {
 class UpdateService {
   static const MethodChannel _channel =
       MethodChannel(AppConstants.updateChannel);
+  static const MethodChannel _windowsChannel =
+      MethodChannel(AppConstants.windowsChannel);
 
   static const Duration _periodicCheckInterval = Duration(hours: 4);
   static const Duration _minAutoResumeInterval = Duration(hours: 4);
@@ -894,6 +897,7 @@ class UpdateService {
         await openReleasePage();
       }
     } catch (e) {
+      final fileStillExists = await File(path).exists();
       VpnService.logStructured(
         'Ошибка установки обновления',
         level: LogLevel.error,
@@ -904,6 +908,7 @@ class UpdateService {
       _emit(
         _state.copyWith(
           status: UpdateStatus.error,
+          clearDownloadedFile: !fileStillExists,
           errorMessage: 'Ошибка установки: $e',
           message: 'Не удалось установить обновление',
         ),
@@ -1053,6 +1058,375 @@ class UpdateService {
     );
   }
 
+  /// Encodes a PowerShell command string into UTF-16LE Base64 for `-EncodedCommand`.
+  /// Avoids `.ps1` file ExecutionPolicy blocks, Windows-1251 ANSI codepage mojibake,
+  /// and command-line quoting hazards with spaces, quotes, brackets, or Cyrillic paths.
+  static String encodePowerShellCommand(String command) {
+    final units = command.codeUnits;
+    final bytes = Uint8List(units.length * 2);
+    for (int i = 0; i < units.length; i++) {
+      final u = units[i];
+      bytes[i * 2] = u & 0xFF;
+      bytes[i * 2 + 1] = (u >> 8) & 0xFF;
+    }
+    return base64.encode(bytes);
+  }
+
+  /// Prepends a UTF-8 BOM (`0xEF 0xBB 0xBF`) so Windows PowerShell 5.1 always
+  /// parses `.ps1` files as UTF-8 instead of legacy system ANSI (CP1251).
+  static Uint8List encodeUtf8WithBom(String content) {
+    final body = utf8.encode(content);
+    final out = Uint8List(body.length + 3);
+    out[0] = 0xEF;
+    out[1] = 0xBB;
+    out[2] = 0xBF;
+    out.setRange(3, out.length, body);
+    return out;
+  }
+
+  /// Builds the PowerShell bootstrap one-liner that loads and executes `apply_update.ps1`
+  /// explicitly as UTF-8 in memory without triggering `-File` ExecutionPolicy restrictions.
+  static String buildWindowsBootstrapCommand(String scriptPath) {
+    final escaped = _escapePsSingleQuote(scriptPath);
+    return "\$p = '$escaped'; "
+        "\$raw = [System.IO.File]::ReadAllText(\$p, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF); "
+        "& ([ScriptBlock]::Create(\$raw))";
+  }
+
+  /// Builds a pure-ASCII PowerShell 5.1+ update installer script that reads all Unicode
+  /// paths and options from `update_params.json`, waits for the running client to exit,
+  /// atomically overwrites files (checking `linkpc.exe` and `flutter_windows.dll` first),
+  /// writes structured status/errors to `linkpc.log`, and relaunches the updated client.
+  static String buildWindowsUpdateScript({String? paramsJsonPath}) {
+    final explicitPathExpr = paramsJsonPath != null
+        ? "'${_escapePsSingleQuote(paramsJsonPath)}'"
+        : r"(Join-Path $PSScriptRoot 'update_params.json')";
+    return '''
+\$ErrorActionPreference = 'Stop'
+\$ProgressPreference = 'SilentlyContinue'
+
+\$paramsPath = $explicitPathExpr
+if (-not \$paramsPath -or -not [System.IO.File]::Exists(\$paramsPath)) {
+  if (\$PSScriptRoot) {
+    \$paramsPath = Join-Path \$PSScriptRoot 'update_params.json'
+  } elseif (\$env:LINKPC_UPDATE_PARAMS) {
+    \$paramsPath = \$env:LINKPC_UPDATE_PARAMS
+  }
+}
+
+\$rawParams = [System.IO.File]::ReadAllText(\$paramsPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+\$cfg = \$rawParams | ConvertFrom-Json
+
+function Write-LinkpcLog([string]\$level, [string]\$msg, [string]\$errText) {
+  try {
+    \$lf = [string]\$cfg.logFile
+    if (-not \$lf) { return }
+    \$parent = [System.IO.Path]::GetDirectoryName(\$lf)
+    if (\$parent -and -not [System.IO.Directory]::Exists(\$parent)) {
+      [System.IO.Directory]::CreateDirectory(\$parent) | Out-Null
+    }
+    \$entry = [ordered]@{
+      ts = [DateTime]::UtcNow.ToString('o')
+      level = \$level
+      category = 'system'
+      tag = 'Update'
+      msg = \$msg
+    }
+    if (\$errText) {
+      \$entry['fields'] = @{
+        version = [string]\$cfg.version
+        error = \$errText
+      }
+    } else {
+      \$entry['fields'] = @{
+        version = [string]\$cfg.version
+      }
+    }
+    \$line = (\$entry | ConvertTo-Json -Depth 4 -Compress) + [Environment]::NewLine
+    \$utf8NoBom = New-Object System.Text.UTF8Encoding(\$false)
+    [System.IO.File]::AppendAllText(\$lf, \$line, \$utf8NoBom)
+  } catch {}
+}
+
+\$updateSucceeded = \$false
+\$sourceDir = [System.IO.Path]::GetFullPath([string]\$cfg.sourceDir)
+\$installDir = [System.IO.Path]::GetFullPath([string]\$cfg.installDir)
+\$exePath = [string]\$cfg.exePath
+\$tempDir = [string]\$cfg.tempDir
+\$installPrefix = \$installDir.TrimEnd('\\', '/') + '\\'
+
+try {
+  \$targetPid = [int]\$cfg.pid
+  if (\$targetPid -gt 0) {
+    try {
+      \$parentProc = Get-Process -Id \$targetPid -ErrorAction SilentlyContinue
+      if (\$parentProc -and -not \$parentProc.HasExited) {
+        \$null = \$parentProc.WaitForExit(20000)
+      }
+    } catch {}
+  }
+
+  Start-Sleep -Milliseconds 400
+
+  try {
+    Get-Process -Name 'linkpc' -ErrorAction SilentlyContinue | ForEach-Object {
+      try {
+        if (\$_.Path -and \$_.Path.StartsWith(\$installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          \$null = \$_.WaitForExit(3000)
+          if (-not \$_.HasExited) {
+            Stop-Process -Id \$_.Id -Force -ErrorAction SilentlyContinue
+          }
+        }
+      } catch {}
+    }
+  } catch {}
+
+  try {
+    Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue | ForEach-Object {
+      try {
+        if (\$_.Path -and \$_.Path.StartsWith(\$installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          Stop-Process -Id \$_.Id -Force -ErrorAction SilentlyContinue
+        }
+      } catch {}
+    }
+  } catch {}
+
+  Start-Sleep -Milliseconds 250
+
+  \$sourcePrefix = \$sourceDir.TrimEnd('\\', '/') + '\\'
+  \$allFiles = @([System.IO.Directory]::GetFiles(\$sourceDir, '*', [System.IO.SearchOption]::AllDirectories))
+  if (\$allFiles.Count -eq 0) {
+    throw 'Extracted update directory contains no files'
+  }
+
+  \$priorityFiles = New-Object System.Collections.Generic.List[string]
+  \$otherFiles = New-Object System.Collections.Generic.List[string]
+  foreach (\$f in \$allFiles) {
+    \$leaf = [System.IO.Path]::GetFileName(\$f)
+    if (\$leaf.Equals('linkpc.exe', [System.StringComparison]::OrdinalIgnoreCase) -or
+        \$leaf.Equals('flutter_windows.dll', [System.StringComparison]::OrdinalIgnoreCase)) {
+      \$priorityFiles.Add(\$f)
+    } else {
+      \$otherFiles.Add(\$f)
+    }
+  }
+
+  \$orderedFiles = New-Object System.Collections.Generic.List[string]
+  \$orderedFiles.AddRange(\$priorityFiles)
+  \$orderedFiles.AddRange(\$otherFiles)
+
+  foreach (\$srcFile in \$orderedFiles) {
+    \$rel = \$srcFile.Substring(\$sourcePrefix.Length)
+    \$dstFile = [System.IO.Path]::Combine(\$installDir, \$rel)
+    \$dstDir = [System.IO.Path]::GetDirectoryName(\$dstFile)
+    if (\$dstDir -and -not [System.IO.Directory]::Exists(\$dstDir)) {
+      [System.IO.Directory]::CreateDirectory(\$dstDir) | Out-Null
+    }
+    for (\$attempt = 1; \$attempt -le 24; \$attempt++) {
+      try {
+        if ([System.IO.File]::Exists(\$dstFile)) {
+          \$attrs = [System.IO.File]::GetAttributes(\$dstFile)
+          if ((\$attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.File]::SetAttributes(\$dstFile, [System.IO.FileAttributes]::Normal)
+          }
+        }
+        [System.IO.File]::Copy(\$srcFile, \$dstFile, \$true)
+        break
+      } catch {
+        if (\$attempt -ge 24) {
+          throw "Failed to copy '\$rel': \$(\$_.Exception.Message)"
+        }
+        Start-Sleep -Milliseconds 500
+      }
+    }
+  }
+
+  \$updateSucceeded = \$true
+  Write-LinkpcLog 'info' ([string]\$cfg.successMsg) ''
+} catch {
+  Write-LinkpcLog 'error' ([string]\$cfg.errorMsg) \$_.Exception.Message
+}
+
+try {
+  if (\$exePath -and [System.IO.File]::Exists(\$exePath)) {
+    if (\$updateSucceeded -and [bool]\$cfg.restoreTunnel) {
+      Start-Process -FilePath \$exePath -WorkingDirectory \$installDir -WindowStyle Normal -ArgumentList '--tun-connect'
+    } else {
+      Start-Process -FilePath \$exePath -WorkingDirectory \$installDir -WindowStyle Normal
+    }
+  }
+} catch {
+  Write-LinkpcLog 'error' ([string]\$cfg.errorMsg) "Relaunch failed: \$(\$_.Exception.Message)"
+}
+
+if (\$updateSucceeded -and \$tempDir -and [System.IO.Directory]::Exists(\$tempDir)) {
+  try { Remove-Item -LiteralPath \$tempDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+} elseif (\$sourceDir -and [System.IO.Directory]::Exists(\$sourceDir)) {
+  try { Remove-Item -LiteralPath \$sourceDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
+''';
+  }
+
+  static String _resolveWindowsPowerShellExecutable() {
+    final sysRoot = Platform.environment['SystemRoot'] ??
+        Platform.environment['WINDIR'] ??
+        r'C:\Windows';
+    final fullPath = '$sysRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+    if (File(fullPath).existsSync()) {
+      return fullPath;
+    }
+    return 'powershell.exe';
+  }
+
+  static Future<void> _extractWindowsZipArchive(
+    String zipPath,
+    Directory stagingDir,
+  ) async {
+    final sysRoot = Platform.environment['SystemRoot'] ??
+        Platform.environment['WINDIR'] ??
+        r'C:\Windows';
+    final tarExe = '$sysRoot\\System32\\tar.exe';
+    if (File(tarExe).existsSync()) {
+      try {
+        final tarRes = await Process.run(
+          tarExe,
+          ['-xf', zipPath, '-C', stagingDir.path],
+        ).timeout(const Duration(seconds: 45));
+        if (tarRes.exitCode == 0 &&
+            await _locateExtractedAppDir(stagingDir, 'linkpc.exe') != null) {
+          return;
+        }
+      } catch (_) {}
+      if (await stagingDir.exists()) {
+        await stagingDir.delete(recursive: true);
+      }
+      await stagingDir.create(recursive: true);
+    }
+
+    final psExe = _resolveWindowsPowerShellExecutable();
+    final escapedZip = _escapePsSingleQuote(zipPath);
+    final escapedDest = _escapePsSingleQuote(stagingDir.path);
+    final extractCmd =
+        "\$ErrorActionPreference = 'Stop'; "
+        "\$ProgressPreference = 'SilentlyContinue'; "
+        "Expand-Archive -LiteralPath '$escapedZip' -DestinationPath '$escapedDest' -Force";
+    final extractRes = await Process.run(
+      psExe,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        encodePowerShellCommand(extractCmd),
+      ],
+    ).timeout(const Duration(seconds: 90));
+
+    if (extractRes.exitCode != 0) {
+      try {
+        final badZip = File(zipPath);
+        if (await badZip.exists()) await badZip.delete();
+      } catch (_) {}
+      throw Exception(
+        'Ошибка распаковки архива обновления: ${extractRes.stderr.toString().trim()}',
+      );
+    }
+  }
+
+  /// Launches the background Windows updater process with a valid hidden console
+  /// (`CREATE_NO_WINDOW` / `ShellExecuteExW`), avoiding Dart's `ProcessStartMode.detached`
+  /// (`DETACHED_PROCESS`), which causes PowerShell `ConsoleHost` (`CONOUT$`) to exit
+  /// silently with code 0 before executing the update script.
+  static Future<String> _launchWindowsUpdaterProcess({
+    required String encodedCommand,
+    required String workingDir,
+    required bool elevate,
+  }) async {
+    try {
+      final nativeResult = await _windowsChannel.invokeMethod<String>(
+        'launchUpdater',
+        {
+          'encodedCommand': encodedCommand,
+          'workingDir': workingDir,
+          'elevate': elevate,
+        },
+      );
+      if (nativeResult != null && nativeResult.isNotEmpty) {
+        return nativeResult;
+      }
+    } on MissingPluginException {
+      // Fallback for older runner binaries without launchUpdater channel method
+    } catch (e) {
+      VpnService.logStructured(
+        'Нативный запуск обновлятора Windows недоступен, переход на резервный запуск',
+        level: LogLevel.warn,
+        tag: 'Update',
+        category: LogCategory.system,
+        fields: {'error': e.toString()},
+      );
+    }
+
+    final psExe = _resolveWindowsPowerShellExecutable();
+    final psEscaped = _escapePsSingleQuote(psExe);
+    final workEscaped = _escapePsSingleQuote(workingDir);
+
+    final String fallbackLauncher;
+    if (elevate) {
+      fallbackLauncher = '''
+\$ErrorActionPreference = 'Stop'
+try {
+  Start-Process -FilePath '$psEscaped' -Verb RunAs -WorkingDirectory '$workEscaped' -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','$encodedCommand')
+  Write-Output 'STARTED'
+} catch [System.ComponentModel.Win32Exception] {
+  if (\$_.Exception.NativeErrorCode -eq 1223) {
+    Write-Output 'CANCELLED'
+  } else {
+    throw
+  }
+}
+''';
+    } else {
+      fallbackLauncher = '''
+\$ErrorActionPreference = 'Stop'
+\$psi = New-Object System.Diagnostics.ProcessStartInfo
+\$psi.FileName = '$psEscaped'
+\$psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedCommand'
+\$psi.WorkingDirectory = '$workEscaped'
+\$psi.UseShellExecute = \$false
+\$psi.CreateNoWindow = \$true
+\$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+\$proc = [System.Diagnostics.Process]::Start(\$psi)
+if (\$null -eq \$proc) { throw 'Process.Start returned null' }
+Write-Output 'STARTED'
+''';
+    }
+
+    final res = await Process.run(
+      psExe,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        encodePowerShellCommand(fallbackLauncher),
+      ],
+      workingDirectory: workingDir,
+    ).timeout(const Duration(seconds: 30));
+
+    final stdoutStr = res.stdout.toString().trim();
+    if (stdoutStr.contains('CANCELLED')) {
+      return 'CANCELLED';
+    }
+    if (res.exitCode != 0 || !stdoutStr.contains('STARTED')) {
+      final errDetail = res.stderr.toString().trim().isNotEmpty
+          ? res.stderr.toString().trim()
+          : 'exitCode=${res.exitCode}';
+      return 'ERROR:$errDetail';
+    }
+    return 'STARTED';
+  }
+
   static Future<void> _installWindowsZip(
     String zipPath,
     AppReleaseInfo release,
@@ -1064,31 +1438,27 @@ class UpdateService {
     }
     await stagingDir.create(recursive: true);
 
-    final escapedZip = _escapePsSingleQuote(zipPath);
-    final escapedDest = _escapePsSingleQuote(stagingDir.path);
-    final extractRes = await Process.run(
-      'powershell',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        "Expand-Archive -LiteralPath '$escapedZip' -DestinationPath '$escapedDest' -Force",
-      ],
-    );
-
-    if (extractRes.exitCode != 0) {
-      throw Exception('Ошибка распаковки zip: ${extractRes.stderr}');
-    }
+    await _extractWindowsZipArchive(zipPath, stagingDir);
 
     final sourceDir = await _locateExtractedAppDir(stagingDir, 'linkpc.exe');
     if (sourceDir == null) {
+      try {
+        final badZip = File(zipPath);
+        if (await badZip.exists()) await badZip.delete();
+      } catch (_) {}
       throw Exception('В архиве обновления не найден linkpc.exe');
     }
 
     final currentExe = Platform.resolvedExecutable;
     final installDir = File(currentExe).parent.path;
     final writable = await _isDirectoryWritable(installDir);
+    bool isElevated = false;
+    try {
+      isElevated =
+          await _windowsChannel.invokeMethod<bool>('isElevated') ?? false;
+    } catch (_) {}
+    final needsElevation = !writable && !isElevated;
+
     final shouldRestoreTunnel =
         VpnService.status.isConnected || VpnService.status.isBusy;
     _restoreTunnelAfterInstallCancel = shouldRestoreTunnel;
@@ -1096,66 +1466,66 @@ class UpdateService {
       await VpnService.stopTunnel();
     }
 
+    await LogService.init();
+    final logFilePath =
+        LogService.localLogFilePath ?? await VpnService.getNativeLogFilePath() ?? '';
+
+    final paramsPath = '${tempDir.path}\\update_params.json';
     final scriptPath = '${tempDir.path}\\apply_update.ps1';
-    final copyTarget = _escapePsSingleQuote(installDir);
-    final copySource = _escapePsSingleQuote('${sourceDir.path}\\*');
-    final exeEscaped = _escapePsSingleQuote(currentExe);
-    final dirEscaped = _escapePsSingleQuote(installDir);
-    final tempEscaped = _escapePsSingleQuote(tempDir.path);
 
-    final psScript = '''
-\$ErrorActionPreference = 'Stop'
-try { Wait-Process -Id $pid -Timeout 20 -ErrorAction SilentlyContinue } catch {}
-Start-Sleep -Milliseconds 500
-try {
-  Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue |
-    Where-Object { \$_.Path -and \$_.Path.StartsWith('$dirEscaped', [System.StringComparison]::OrdinalIgnoreCase) } |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-} catch {}
-Start-Sleep -Milliseconds 300
-for (\$attempt = 1; \$attempt -le 4; \$attempt++) {
-  try {
-    Copy-Item -Path '$copySource' -Destination '$copyTarget' -Recurse -Force
-    break
-  } catch {
-    if (\$attempt -ge 4) { throw }
-    Start-Sleep -Milliseconds 500
-  }
-}
-Start-Process -FilePath '$exeEscaped' -WorkingDirectory '$dirEscaped'
-try { Remove-Item -Path '$tempEscaped' -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-''';
+    final paramsMap = <String, dynamic>{
+      'pid': pid,
+      'version': release.version,
+      'sourceDir': sourceDir.path,
+      'installDir': installDir,
+      'exePath': currentExe,
+      'tempDir': tempDir.path,
+      'logFile': logFilePath,
+      'restoreTunnel': shouldRestoreTunnel,
+      'successMsg':
+          'Обновление Windows клиента до ${release.displayVersion} успешно установлено',
+      'errorMsg':
+          'Ошибка применения обновления Windows (${release.displayVersion})',
+    };
+    await File(paramsPath).writeAsString(
+      const JsonEncoder.withIndent('  ').convert(paramsMap),
+      flush: true,
+    );
 
-    await File(scriptPath).writeAsString(psScript, flush: true);
+    final psScript = buildWindowsUpdateScript(paramsJsonPath: paramsPath);
+    await File(scriptPath).writeAsBytes(
+      encodeUtf8WithBom(psScript),
+      flush: true,
+    );
 
-    if (writable) {
-      await Process.start(
-        'powershell',
-        [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-File',
-          scriptPath,
-        ],
-        mode: ProcessStartMode.detached,
+    final bootstrapCmd = buildWindowsBootstrapCommand(scriptPath);
+    final encodedCmd = encodePowerShellCommand(bootstrapCmd);
+    final launcherWorkDir = tempDir.parent.existsSync()
+        ? tempDir.parent.path
+        : Directory.systemTemp.path;
+
+    final launchStatus = await _launchWindowsUpdaterProcess(
+      encodedCommand: encodedCmd,
+      workingDir: launcherWorkDir,
+      elevate: needsElevation,
+    );
+
+    if (launchStatus == 'CANCELLED') {
+      _emit(
+        _state.copyWith(
+          status: UpdateStatus.readyToInstall,
+          message:
+              'Установка отменена. Подтвердите права администратора (UAC) для обновления',
+          clearError: true,
+        ),
       );
-    } else {
-      final escapedScript = _escapePsSingleQuote(scriptPath);
-      await Process.start(
-        'powershell',
-        [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-Command',
-          "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','$escapedScript'",
-        ],
-        mode: ProcessStartMode.detached,
+      await _restoreTunnelIfNeeded('отмена UAC при установке обновления');
+      return;
+    }
+
+    if (launchStatus != 'STARTED') {
+      throw Exception(
+        'Не удалось запустить процесс обновления Windows ($launchStatus)',
       );
     }
 
@@ -1166,8 +1536,9 @@ try { Remove-Item -Path '$tempEscaped' -Recurse -Force -ErrorAction SilentlyCont
       category: LogCategory.system,
       fields: {'version': release.version},
     );
+    await LogService.flush();
 
-    await Future.delayed(const Duration(milliseconds: 250));
+    await Future.delayed(const Duration(milliseconds: 150));
     exit(0);
   }
 
@@ -1292,6 +1663,7 @@ rm -rf $qTemp
       category: LogCategory.system,
       fields: {'version': release.version},
     );
+    await LogService.flush();
 
     await Future.delayed(const Duration(milliseconds: 250));
     exit(0);
@@ -1369,6 +1741,7 @@ rm -rf $qTemp
       category: LogCategory.system,
       fields: {'version': release.version},
     );
+    await LogService.flush();
 
     await Future.delayed(const Duration(milliseconds: 250));
     exit(0);
@@ -1427,11 +1800,19 @@ rm -rf $qTemp
         final temp = await getTemporaryDirectory();
         if (await temp.exists()) {
           await for (final entity in temp.list()) {
-            if (entity is Directory &&
-                entity.path.split(Platform.pathSeparator).last.startsWith('linkpc_update_')) {
-              final stat = await entity.stat();
-              if (DateTime.now().difference(stat.modified).inHours >= 1) {
-                await entity.delete(recursive: true).catchError((_) => entity);
+            if (entity is Directory) {
+              final folderName =
+                  entity.path.split(Platform.pathSeparator).last;
+              if (folderName.startsWith('linkpc_update_')) {
+                final folderVer =
+                    folderName.substring('linkpc_update_'.length);
+                final stat = await entity.stat();
+                if (!isNewerVersion(folderVer, AppConstants.appVersion) ||
+                    DateTime.now().difference(stat.modified).inHours >= 1) {
+                  await entity
+                      .delete(recursive: true)
+                      .catchError((_) => entity);
+                }
               }
             }
           }

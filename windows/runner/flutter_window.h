@@ -39,6 +39,9 @@ class FlutterWindow : public Win32Window {
   bool IsTunnelActive() const;
   bool IsProcessElevated() const;
   bool RelaunchElevated();
+  std::string LaunchUpdater(const std::wstring& encoded_command,
+                            const std::wstring& working_dir,
+                            bool elevate);
   void CleanupTunnelArtifacts();
 
   std::wstring BuildStatusLabel() const;

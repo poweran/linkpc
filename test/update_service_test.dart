@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkpc/core/services/storage_service.dart';
 import 'package:linkpc/core/services/update_service.dart';
@@ -163,6 +164,48 @@ void main() {
       expect(StorageService.getAutoUpdate(), isFalse);
       await StorageService.setAutoUpdate(true);
       expect(StorageService.getAutoUpdate(), isTrue);
+    });
+  });
+
+  group('UpdateService Windows updater encoding and script generation', () {
+    test('encodes PowerShell command as UTF-16LE Base64 including Cyrillic and spaces', () {
+      const cmd = r"$p = 'C:\Users\Владимир Борис\Рабочий стол\linkpc [x64]\apply_update.ps1'";
+      final b64 = UpdateService.encodePowerShellCommand(cmd);
+      expect(b64.contains(' '), isFalse);
+
+      final rawBytes = base64.decode(b64);
+      expect(rawBytes.length, cmd.codeUnits.length * 2);
+
+      final decodedUnits = <int>[];
+      for (int i = 0; i < rawBytes.length; i += 2) {
+        decodedUnits.add(rawBytes[i] | (rawBytes[i + 1] << 8));
+      }
+      expect(String.fromCharCodes(decodedUnits), cmd);
+    });
+
+    test('prepends UTF-8 BOM to PowerShell script bytes for Windows PowerShell 5.1', () {
+      const text = 'Write-Output "Привет"';
+      final bytes = UpdateService.encodeUtf8WithBom(text);
+      expect(bytes.sublist(0, 3), [0xEF, 0xBB, 0xBF]);
+      expect(utf8.decode(bytes.sublist(3)), text);
+    });
+
+    test('builds bootstrap and update scripts safely escaping single quotes and prioritizing core binaries', () {
+      const scriptPath = r"C:\Users\O'Connor\AppData\Local\Temp\linkpc_update_1.0.116\apply_update.ps1";
+      final bootstrap = UpdateService.buildWindowsBootstrapCommand(scriptPath);
+      expect(bootstrap, contains(r"O''Connor"));
+      expect(bootstrap, contains('[System.Text.Encoding]::UTF8'));
+      expect(bootstrap, contains('[ScriptBlock]::Create'));
+
+      const paramsPath = r"C:\Users\O'Connor\AppData\Local\Temp\linkpc_update_1.0.116\update_params.json";
+      final script = UpdateService.buildWindowsUpdateScript(paramsJsonPath: paramsPath);
+      expect(script, contains(r"O''Connor"));
+      expect(script, contains('ConvertFrom-Json'));
+      expect(script, contains("leaf.Equals('linkpc.exe'"));
+      expect(script, contains("leaf.Equals('flutter_windows.dll'"));
+      expect(script, contains('[System.IO.File]::Copy'));
+      expect(script, contains('Write-LinkpcLog'));
+      expect(script, contains('--tun-connect'));
     });
   });
 }

@@ -52,6 +52,32 @@ bool TryGetInt64(const flutter::EncodableMap& map,
   return false;
 }
 
+bool TryGetBool(const flutter::EncodableMap& map,
+                const char* key,
+                bool* out) {
+  auto it = map.find(flutter::EncodableValue(key));
+  if (it == map.end()) return false;
+  if (const auto* val = std::get_if<bool>(&it->second)) {
+    *out = *val;
+    return true;
+  }
+  return false;
+}
+
+std::wstring ResolvePowerShellExecutable() {
+  wchar_t sys_dir[MAX_PATH] = {};
+  UINT len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    std::wstring candidate =
+        std::wstring(sys_dir, static_cast<size_t>(len)) +
+        L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+    if (::GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      return candidate;
+    }
+  }
+  return L"powershell.exe";
+}
+
 std::wstring GetExecutableDirectory() {
   wchar_t exe_path[MAX_PATH] = {};
   DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
@@ -255,6 +281,21 @@ void FlutterWindow::SetupWindowsChannel() {
           result->Success(flutter::EncodableValue(RelaunchElevated()));
           return;
         }
+        if (method == "launchUpdater") {
+          std::string encoded_cmd;
+          std::string work_dir;
+          bool elevate = false;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            TryGetString(*map, "encodedCommand", &encoded_cmd);
+            TryGetString(*map, "workingDir", &work_dir);
+            TryGetBool(*map, "elevate", &elevate);
+          }
+          const std::string launch_res = LaunchUpdater(
+              Utf8ToWide(encoded_cmd), Utf8ToWide(work_dir), elevate);
+          result->Success(flutter::EncodableValue(launch_res));
+          return;
+        }
         if (method == "setDnsBackupPath") {
           if (const auto* path = std::get_if<std::string>(call.arguments())) {
             dns_backup_path_ = Utf8ToWide(*path);
@@ -431,6 +472,76 @@ bool FlutterWindow::RelaunchElevated() {
       GetHandle(), L"runas", exe_path, L"--tun-connect",
       work_dir.empty() ? nullptr : work_dir.c_str(), SW_SHOWNORMAL);
   return reinterpret_cast<INT_PTR>(res) > 32;
+}
+
+std::string FlutterWindow::LaunchUpdater(const std::wstring& encoded_command,
+                                         const std::wstring& working_dir,
+                                         bool elevate) {
+  if (encoded_command.empty()) {
+    return "ERROR:EMPTY_COMMAND";
+  }
+
+  const std::wstring ps_exe = ResolvePowerShellExecutable();
+  const std::wstring params =
+      L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+      encoded_command;
+  const wchar_t* work_dir_ptr =
+      working_dir.empty() ? nullptr : working_dir.c_str();
+
+  if (elevate && !IsProcessElevated()) {
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd = GetHandle();
+    sei.lpVerb = L"runas";
+    sei.lpFile = ps_exe.c_str();
+    sei.lpParameters = params.c_str();
+    sei.lpDirectory = work_dir_ptr;
+    sei.nShow = SW_HIDE;
+    if (!::ShellExecuteExW(&sei)) {
+      const DWORD err = ::GetLastError();
+      if (err == ERROR_CANCELLED) {
+        return "CANCELLED";
+      }
+      return "ERROR:" + std::to_string(err);
+    }
+    if (sei.hProcess != nullptr) {
+      ::CloseHandle(sei.hProcess);
+    }
+    return "STARTED";
+  }
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+
+  // Never use DETACHED_PROCESS with powershell.exe: ConsoleHost requires a
+  // backing conhost (allocated invisibly by CREATE_NO_WINDOW), otherwise
+  // opening CONOUT$ fails with ERROR_INVALID_HANDLE and PowerShell exits
+  // silently with code 0 before executing the update script.
+  std::wstring cmd_with_breakaway = L"\"" + ps_exe + L"\" " + params;
+  BOOL started = ::CreateProcessW(
+      nullptr, cmd_with_breakaway.data(), nullptr, nullptr, FALSE,
+      CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+      nullptr, work_dir_ptr, &si, &pi);
+
+  if (!started) {
+    std::wstring cmd_standard = L"\"" + ps_exe + L"\" " + params;
+    started = ::CreateProcessW(
+        nullptr, cmd_standard.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr, work_dir_ptr, &si,
+        &pi);
+  }
+
+  if (!started) {
+    return "ERROR:" + std::to_string(::GetLastError());
+  }
+
+  ::CloseHandle(pi.hProcess);
+  ::CloseHandle(pi.hThread);
+  return "STARTED";
 }
 
 void FlutterWindow::CleanupTunnelArtifacts() {

@@ -1163,10 +1163,11 @@ class _HomeScreenState extends State<HomeScreen>
       case UpdateStatus.installing:
       case UpdateStatus.permissionRequired:
         return true;
+      case UpdateStatus.error:
+        return _updateState.availableRelease != null;
       case UpdateStatus.idle:
       case UpdateStatus.checking:
       case UpdateStatus.upToDate:
-      case UpdateStatus.error:
         return false;
     }
   }
@@ -1175,13 +1176,18 @@ class _HomeScreenState extends State<HomeScreen>
     final status = _updateState.status;
     final release = _updateState.availableRelease;
     final isPermission = status == UpdateStatus.permissionRequired;
-    final accent = isPermission
-        ? AppColors.warning
-        : (status == UpdateStatus.readyToInstall || status == UpdateStatus.available
-            ? AppColors.neonEmerald
-            : AppColors.cyberCyan);
+    final isError = status == UpdateStatus.error;
+    final accent = isError
+        ? AppColors.error
+        : (isPermission
+            ? AppColors.warning
+            : (status == UpdateStatus.readyToInstall || status == UpdateStatus.available
+                ? AppColors.neonEmerald
+                : AppColors.cyberCyan));
 
-    String title = _updateState.message ?? 'Доступно обновление';
+    String title = isError
+        ? (_updateState.errorMessage ?? _updateState.message ?? 'Ошибка установки обновления')
+        : (_updateState.message ?? 'Доступно обновление');
     String? actionLabel;
     VoidCallback? onAction;
 
@@ -1194,6 +1200,11 @@ class _HomeScreenState extends State<HomeScreen>
     } else if (status == UpdateStatus.permissionRequired) {
       actionLabel = 'РАЗРЕШИТЬ';
       onAction = () => UpdateService.openInstallPermissionSettings();
+    } else if (isError && release != null) {
+      actionLabel = 'ПОВТОРИТЬ';
+      onAction = () => _updateState.downloadedFilePath != null
+          ? UpdateService.installDownloadedUpdate()
+          : UpdateService.downloadAndInstall(autoInstall: true);
     }
 
     return Container(
@@ -1211,11 +1222,13 @@ class _HomeScreenState extends State<HomeScreen>
           Row(
             children: [
               Icon(
-                isPermission
-                    ? Icons.security_update_warning_rounded
-                    : (status == UpdateStatus.downloading || status == UpdateStatus.installing
-                        ? Icons.downloading_rounded
-                        : Icons.system_update_rounded),
+                isError
+                    ? Icons.error_outline_rounded
+                    : (isPermission
+                        ? Icons.security_update_warning_rounded
+                        : (status == UpdateStatus.downloading || status == UpdateStatus.installing
+                            ? Icons.downloading_rounded
+                            : Icons.system_update_rounded)),
                 color: accent,
                 size: 16,
               ),
