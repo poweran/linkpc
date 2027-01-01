@@ -29,6 +29,14 @@ class MainActivity: FlutterActivity() {
     private var updateMethodChannel: MethodChannel? = null
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        val launchedFromHistory =
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if ((savedInstanceState != null || launchedFromHistory) &&
+            intent?.action == Intent.ACTION_VIEW &&
+            intent?.data?.scheme?.equals("linkpc", ignoreCase = true) == true
+        ) {
+            intent = Intent(Intent.ACTION_MAIN)
+        }
         super.onCreate(savedInstanceState)
         val logFile = java.io.File(getExternalFilesDir(null) ?: filesDir, "linkpc.log")
         VpnEvents.initLogFile(logFile)

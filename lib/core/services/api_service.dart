@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import '../constants/app_constants.dart';
@@ -9,11 +10,43 @@ import '../models/user_profile.dart';
 import 'storage_service.dart';
 import 'vpn_service.dart';
 
+class StaleProfileFetchException implements Exception {
+  const StaleProfileFetchException();
+
+  @override
+  String toString() => 'StaleProfileFetchException';
+}
+
 class ApiService {
   static final StreamController<UserProfile> _profileController =
       StreamController<UserProfile>.broadcast();
+  static final StreamController<String> _activeTokenController =
+      StreamController<String>.broadcast();
 
   static Stream<UserProfile> get profileStream => _profileController.stream;
+  static Stream<String> get activeTokenStream => _activeTokenController.stream;
+
+  static int _tokenRevision = 0;
+  static int get tokenRevision => _tokenRevision;
+  static String? _pendingActivatingToken;
+  static bool _pendingInitialImportNotice = false;
+
+  static void markPendingInitialImportNotice() {
+    _pendingInitialImportNotice = true;
+  }
+
+  static bool consumePendingInitialImportNotice() {
+    final val = _pendingInitialImportNotice;
+    _pendingInitialImportNotice = false;
+    return val;
+  }
+
+  @visibleForTesting
+  static void resetStateForTest() {
+    _tokenRevision = 0;
+    _pendingActivatingToken = null;
+    _pendingInitialImportNotice = false;
+  }
 
   static http.Client get _httpClient {
     final io = HttpClient()
@@ -29,21 +62,143 @@ class ApiService {
     return IOClient(io);
   }
 
+  static String? _extractRawCandidateFromLinkpcUri(Uri uri) {
+    if (uri.scheme.toLowerCase() != 'linkpc') return null;
+
+    String? candidate =
+        uri.queryParameters['url'] ?? uri.queryParameters['token'];
+    if (candidate == null || candidate.trim().isEmpty) {
+      for (final entry in uri.queryParameters.entries) {
+        final key = entry.key.toLowerCase();
+        if ((key == 'url' || key == 'token') && entry.value.trim().isNotEmpty) {
+          candidate = entry.value;
+          break;
+        }
+      }
+    }
+
+    if (candidate == null || candidate.trim().isEmpty) {
+      if (uri.path.contains('/sub/')) {
+        candidate = uri.path;
+      } else if (uri.host.toLowerCase() == 'sub' &&
+          uri.pathSegments.isNotEmpty) {
+        candidate = uri.pathSegments.first;
+      } else if (uri.host.toLowerCase() == 'import' && uri.path.length > 1) {
+        candidate = uri.path.substring(1);
+      }
+    }
+
+    if (candidate == null || candidate.trim().isEmpty) return null;
+    return candidate.trim();
+  }
+
+  static String? extractTokenFromUri(Uri uri) {
+    final candidate = _extractRawCandidateFromLinkpcUri(uri);
+    if (candidate == null || candidate.isEmpty) return null;
+    final clean = normalizeToken(candidate);
+    return clean.isEmpty ? null : clean;
+  }
+
   static String normalizeToken(String input) {
     var raw = input.trim();
-    if (raw.startsWith('linkpc://sub?url=')) {
-      raw = Uri.decodeComponent(raw.replaceFirst('linkpc://sub?url=', ''));
+    while (raw.length >= 2 &&
+        ((raw.startsWith('"') && raw.endsWith('"')) ||
+            (raw.startsWith("'") && raw.endsWith("'")))) {
+      raw = raw.substring(1, raw.length - 1).trim();
     }
+    if (raw.isEmpty) return '';
+
+    if (raw.toLowerCase().startsWith('linkpc://')) {
+      final parsedLink = Uri.tryParse(raw);
+      String? extracted =
+          parsedLink != null ? _extractRawCandidateFromLinkpcUri(parsedLink) : null;
+      if (extracted == null || extracted.isEmpty) {
+        final lower = raw.toLowerCase();
+        const urlPrefix = 'linkpc://sub?url=';
+        const tokPrefix = 'linkpc://import?token=';
+        if (lower.startsWith(urlPrefix)) {
+          extracted = raw.substring(urlPrefix.length).trim();
+        } else if (lower.startsWith(tokPrefix)) {
+          extracted = raw.substring(tokPrefix.length).trim();
+        }
+      }
+      if (extracted == null ||
+          extracted.isEmpty ||
+          extracted.toLowerCase().startsWith('linkpc://')) {
+        return '';
+      }
+      raw = extracted;
+    }
+
+    for (var i = 0; i < 2; i++) {
+      if (raw.contains('%2F') ||
+          raw.contains('%2f') ||
+          raw.contains('%3A') ||
+          raw.contains('%3a')) {
+        try {
+          raw = Uri.decodeComponent(raw).trim();
+        } catch (_) {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+
     if (raw.contains('/sub/')) {
       final uri = Uri.tryParse(raw);
       if (uri != null && uri.pathSegments.isNotEmpty) {
         final idx = uri.pathSegments.indexOf('sub');
         if (idx >= 0 && idx + 1 < uri.pathSegments.length) {
-          return uri.pathSegments[idx + 1];
+          final seg = uri.pathSegments[idx + 1].trim();
+          if (seg.isNotEmpty) return seg;
         }
       }
+      final match = RegExp(r'/sub/([^/?#\s&]+)').firstMatch(raw);
+      if (match != null) {
+        final seg = match.group(1)?.trim() ?? '';
+        if (seg.isNotEmpty) return seg;
+      }
     }
-    return raw;
+
+    return raw.split(RegExp(r'[/?#\s&]')).first.trim();
+  }
+
+  /// Immediately activates a newly imported subscription token, invalidating
+  /// any in-flight profile fetches for previous tokens and clearing stale cache.
+  static Future<String> activateToken(String rawInput) async {
+    final clean = normalizeToken(rawInput);
+    if (clean.isEmpty) return '';
+
+    final previous = _pendingActivatingToken ?? StorageService.getToken();
+    _pendingActivatingToken = clean;
+    _tokenRevision++;
+    try {
+      await StorageService.saveToken(clean);
+      if (previous != clean) {
+        await StorageService.clearCachedConfig();
+        VpnService.onSubscriptionActive();
+      }
+    } finally {
+      if (_pendingActivatingToken == clean) {
+        _pendingActivatingToken = null;
+      }
+    }
+
+    _activeTokenController.add(clean);
+    return clean;
+  }
+
+  static bool _isStaleFetch(
+    String cleanToken,
+    int startRevision, {
+    required bool persistToken,
+  }) {
+    if (persistToken) {
+      return _tokenRevision != startRevision;
+    }
+    final active = _pendingActivatingToken ?? StorageService.getToken();
+    return active != null && active.isNotEmpty && active != cleanToken;
   }
 
   static String buildSubscriptionUrl(String token) {
@@ -233,11 +388,22 @@ class ApiService {
   static Future<UserProfile> fetchProfile(
     String token, {
     bool rejectNotFound = false,
+    bool persistToken = false,
+    http.Client? httpClient,
   }) async {
     final cleanToken = normalizeToken(token);
+    if (cleanToken.isEmpty) {
+      throw Exception('Токен подписки пуст');
+    }
+
+    final int startRevision = _tokenRevision;
+    if (_isStaleFetch(cleanToken, startRevision, persistToken: persistToken)) {
+      throw const StaleProfileFetchException();
+    }
+
     final url = buildSubscriptionUrl(cleanToken);
 
-    final client = _httpClient;
+    final client = httpClient ?? _httpClient;
     http.Response response;
     try {
       response = await client
@@ -251,6 +417,11 @@ class ApiService {
           .timeout(const Duration(seconds: 10));
     } finally {
       client.close();
+    }
+
+    // Discard stale HTTP response if another token was activated while in flight
+    if (_isStaleFetch(cleanToken, startRevision, persistToken: persistToken)) {
+      throw const StaleProfileFetchException();
     }
 
     UserProfile profile;
@@ -276,7 +447,30 @@ class ApiService {
       rethrow;
     }
 
-    await StorageService.saveToken(cleanToken);
+    if (_isStaleFetch(cleanToken, startRevision, persistToken: persistToken)) {
+      throw const StaleProfileFetchException();
+    }
+
+    if (persistToken) {
+      final previous = _pendingActivatingToken ?? StorageService.getToken();
+      _pendingActivatingToken = cleanToken;
+      _tokenRevision++;
+      try {
+        await StorageService.saveToken(cleanToken);
+      } finally {
+        if (_pendingActivatingToken == cleanToken) {
+          _pendingActivatingToken = null;
+        }
+      }
+      if (previous != cleanToken) {
+        _activeTokenController.add(cleanToken);
+      }
+    } else {
+      final currentSaved = StorageService.getToken();
+      if (currentSaved == null || currentSaved.isEmpty) {
+        await StorageService.saveToken(cleanToken);
+      }
+    }
 
     if (profile.isBlocked) {
       await StorageService.clearCachedConfig();

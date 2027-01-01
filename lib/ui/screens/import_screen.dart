@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/models/vpn_state.dart';
 import '../../core/services/api_service.dart';
 import '../../core/services/storage_service.dart';
+import '../../core/services/vpn_service.dart';
 import '../widgets/cyber_card.dart';
 
 class ImportScreen extends StatefulWidget {
@@ -16,7 +19,9 @@ class ImportScreen extends StatefulWidget {
 
 class _ImportScreenState extends State<ImportScreen> {
   final TextEditingController _textController = TextEditingController();
+  StreamSubscription<String>? _activeTokenSub;
   bool _isLoading = false;
+  bool _isSavingLocally = false;
   String? _errorMessage;
 
   @override
@@ -26,6 +31,14 @@ class _ImportScreenState extends State<ImportScreen> {
     if (existing != null && existing.isNotEmpty) {
       _textController.text = existing;
     }
+    _activeTokenSub = ApiService.activeTokenStream.listen((newToken) {
+      if (!mounted || _isSavingLocally) return;
+      _textController.text = newToken;
+      _errorMessage = null;
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop(false);
+      }
+    });
   }
 
   Future<void> _pasteFromClipboard() async {
@@ -45,24 +58,54 @@ class _ImportScreenState extends State<ImportScreen> {
       return;
     }
 
+    final token = ApiService.normalizeToken(raw);
+    if (token.isEmpty) {
+      setState(() => _errorMessage = 'Некорректная ссылка или токен подписки');
+      return;
+    }
+
     setState(() {
       _isLoading = true;
+      _isSavingLocally = true;
       _errorMessage = null;
     });
 
     try {
-      final token = ApiService.normalizeToken(raw);
-      await ApiService.fetchProfile(token, rejectNotFound: true);
-      await StorageService.saveToken(token);
+      final wasTunnelActive = VpnService.status.isConnected ||
+          VpnService.status == VpnStatus.connecting;
+      final prof = await ApiService.fetchProfile(
+        token,
+        rejectNotFound: true,
+        persistToken: true,
+      );
+
+      if (!prof.isBlocked &&
+          wasTunnelActive &&
+          VpnService.hasUsableProxyOutbound(prof.rawSingboxConfig)) {
+        await VpnService.stopTunnel();
+        await Future.delayed(const Duration(milliseconds: 500));
+        await VpnService.startTunnel(
+          prof.rawSingboxConfig,
+          routingMode: StorageService.getRoutingMode(),
+        );
+      }
 
       if (mounted) {
         Navigator.of(context).pop(true);
+      }
+    } on StaleProfileFetchException {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isSavingLocally = false;
+        });
       }
     } catch (e) {
       if (mounted) {
         final cleaned = e.toString().replaceFirst('Exception: ', '');
         setState(() {
           _isLoading = false;
+          _isSavingLocally = false;
           _errorMessage = 'Не удалось загрузить профиль: $cleaned';
         });
       }
@@ -71,6 +114,7 @@ class _ImportScreenState extends State<ImportScreen> {
 
   @override
   void dispose() {
+    _activeTokenSub?.cancel();
     _textController.dispose();
     super.dispose();
   }

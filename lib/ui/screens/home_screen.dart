@@ -52,6 +52,7 @@ class _HomeScreenState extends State<HomeScreen>
   SpeedTestResult? _lastSpeedTestResult;
   bool _isLoading = true;
   bool _isProfileRefreshing = false;
+  String? _refreshingToken;
   String _routingMode = AppConstants.routeModeSmart;
 
   static const int _maxMiniLogs = 100;
@@ -64,6 +65,7 @@ class _HomeScreenState extends State<HomeScreen>
   StreamSubscription<LogEntry>? _logsSub;
   StreamSubscription<UpdateState>? _updateSub;
   StreamSubscription<UserProfile>? _profileSub;
+  StreamSubscription<String>? _activeTokenSub;
   UpdateState _updateState = UpdateService.state;
   Timer? _miniRevealTimer;
   final List<LogEntry> _miniRevealQueue = [];
@@ -264,13 +266,31 @@ class _HomeScreenState extends State<HomeScreen>
       }
     });
 
-    _profileSub = ApiService.profileStream.listen((prof) {
-      if (mounted && !_isProfileRefreshing) {
+    _activeTokenSub = ApiService.activeTokenStream.listen((newToken) {
+      if (!mounted) return;
+      if (_profile.token != newToken) {
         setState(() {
-          _profile = prof;
-          _isLoading = false;
+          _isLoading = true;
+          _isProfileRefreshing = true;
+          _refreshingToken = newToken;
         });
       }
+    });
+
+    _profileSub = ApiService.profileStream.listen((prof) {
+      if (!mounted) return;
+      final activeToken = StorageService.getToken();
+      if (activeToken != null &&
+          activeToken.isNotEmpty &&
+          prof.token != activeToken) {
+        return;
+      }
+      setState(() {
+        _profile = prof;
+        _isLoading = false;
+        _isProfileRefreshing = false;
+        _refreshingToken = null;
+      });
     });
 
     _statusSub = VpnService.statusStream.listen((status) {
@@ -328,7 +348,24 @@ class _HomeScreenState extends State<HomeScreen>
       }
     }
 
+    final showInitialImportNotice =
+        ApiService.consumePendingInitialImportNotice();
     await _loadProfile(token);
+
+    if (showInitialImportNotice && mounted) {
+      if (_profile.isBlocked) {
+        _showBlockedSubscriptionSnackBar(_profile);
+      } else if (_profile.token == ApiService.normalizeToken(token)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Профиль «${_profile.clientName}» успешно импортирован',
+            ),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      }
+    }
 
     if (_shouldMeasure) {
       _refreshPing();
@@ -421,18 +458,28 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _loadProfile(String token, {bool manual = false}) async {
-    if (_isProfileRefreshing) return;
+    final cleanToken = ApiService.normalizeToken(token);
+    if (cleanToken.isEmpty) return;
+    if (_isProfileRefreshing && _refreshingToken == cleanToken) return;
     setState(() {
       _isLoading = true;
       _isProfileRefreshing = true;
+      _refreshingToken = cleanToken;
     });
     try {
-      final prof = await ApiService.fetchProfile(token);
+      final prof = await ApiService.fetchProfile(cleanToken);
+      final currentActive = StorageService.getToken();
+      if (currentActive != null &&
+          currentActive.isNotEmpty &&
+          currentActive != cleanToken) {
+        return;
+      }
       if (mounted) {
         setState(() {
           _profile = prof;
           _isLoading = false;
           _isProfileRefreshing = false;
+          _refreshingToken = null;
         });
       }
       if (prof.isBlocked) {
@@ -467,7 +514,15 @@ class _HomeScreenState extends State<HomeScreen>
           );
         }
       }
+    } on StaleProfileFetchException {
+      return;
     } catch (e) {
+      final currentActive = StorageService.getToken();
+      if (currentActive != null &&
+          currentActive.isNotEmpty &&
+          currentActive != cleanToken) {
+        return;
+      }
       VpnService.logStructured(
         'Ошибка обновления профиля',
         level: LogLevel.error,
@@ -483,19 +538,21 @@ class _HomeScreenState extends State<HomeScreen>
         if (mounted) {
           setState(() {
             _profile = UserProfile(
-              token: token,
+              token: cleanToken,
               clientName: 'linkpc Gateway (Кэш)',
               planName: 'Активный профиль',
               rawSingboxConfig: cached,
             );
             _isLoading = false;
             _isProfileRefreshing = false;
+            _refreshingToken = null;
           });
         }
       } else if (mounted) {
         setState(() {
           _isLoading = false;
           _isProfileRefreshing = false;
+          _refreshingToken = null;
         });
       }
       if (mounted && (manual || cached == null)) {
@@ -609,9 +666,11 @@ class _HomeScreenState extends State<HomeScreen>
     final res = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (context) => const ImportScreen()),
     );
-    if (res == true) {
+    if (res == true && mounted) {
       final token = StorageService.getToken();
-      if (token != null) _loadProfile(token);
+      if (token != null && token.isNotEmpty && _profile.token != token) {
+        await _loadProfile(token);
+      }
     }
   }
 
@@ -642,6 +701,7 @@ class _HomeScreenState extends State<HomeScreen>
     _logsSub?.cancel();
     _updateSub?.cancel();
     _profileSub?.cancel();
+    _activeTokenSub?.cancel();
     _miniRevealTimer?.cancel();
     _stopPingTimer();
     _cancelAndCloseConnections();
@@ -1923,7 +1983,16 @@ class _HomeScreenState extends State<HomeScreen>
               InkWell(
                 onTap: _isProfileRefreshing
                     ? null
-                    : (hasToken ? () => _loadProfile(token, manual: true) : _openImportModal),
+                    : (hasToken
+                        ? () {
+                            final latest = StorageService.getToken();
+                            if (latest != null && latest.isNotEmpty) {
+                              _loadProfile(latest, manual: true);
+                            } else {
+                              _openImportModal();
+                            }
+                          }
+                        : _openImportModal),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                   child: _isProfileRefreshing

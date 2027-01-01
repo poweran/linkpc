@@ -185,6 +185,14 @@ class VpnService {
     return null;
   }
 
+  static Future<void> showDesktopWindow() async {
+    final channel = _activeDesktopTrayChannel;
+    if (channel == null) return;
+    try {
+      await channel.invokeMethod('showWindow');
+    } catch (_) {}
+  }
+
   static VpnStatus get status => _currentStatus;
   static TrafficStats get traffic => _currentTraffic;
   static Stream<VpnStatus> get statusStream => _statusController.stream;

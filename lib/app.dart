@@ -4,7 +4,12 @@ import 'core/constants/app_constants.dart';
 import 'ui/screens/home_screen.dart';
 
 class LinkpcApp extends StatelessWidget {
-  static final RouteObserver<ModalRoute<void>> routeObserver = RouteObserver<ModalRoute<void>>();
+  static final GlobalKey<NavigatorState> navigatorKey =
+      GlobalKey<NavigatorState>();
+  static final GlobalKey<ScaffoldMessengerState> scaffoldMessengerKey =
+      GlobalKey<ScaffoldMessengerState>();
+  static final RouteObserver<ModalRoute<void>> routeObserver =
+      RouteObserver<ModalRoute<void>>();
 
   const LinkpcApp({super.key});
 
@@ -12,6 +17,8 @@ class LinkpcApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: AppConstants.appName,
+      navigatorKey: navigatorKey,
+      scaffoldMessengerKey: scaffoldMessengerKey,
       navigatorObservers: [routeObserver],
       debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.dark,

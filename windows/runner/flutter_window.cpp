@@ -193,6 +193,12 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
 
+  if (HWND hwnd = GetHandle()) {
+    // Allow non-elevated browser launches to forward linkpc:// deep links
+    // via WM_COPYDATA even when linkpc is running elevated in TUN mode.
+    ::ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+  }
+
   RECT frame = GetClientArea();
 
   flutter_controller_ = std::make_unique<flutter::FlutterViewController>(

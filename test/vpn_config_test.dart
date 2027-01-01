@@ -1,9 +1,30 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:linkpc/core/constants/app_constants.dart';
 import 'package:linkpc/core/models/user_profile.dart';
 import 'package:linkpc/core/services/api_service.dart';
+import 'package:linkpc/core/services/storage_service.dart';
 import 'package:linkpc/core/services/vpn_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _ControlledHttpClient extends http.BaseClient {
+  final Future<http.Response> Function(http.BaseRequest request) _handler;
+
+  _ControlledHttpClient(this._handler);
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final resp = await _handler(request);
+    return http.StreamedResponse(
+      Stream<List<int>>.value(utf8.encode(resp.body)),
+      resp.statusCode,
+      headers: resp.headers,
+      request: request,
+    );
+  }
+}
 
 void main() {
   group('VpnService.prepareConfig network optimizations', () {
@@ -655,6 +676,97 @@ void main() {
         ),
         throwsException,
       );
+    });
+  });
+
+  group('Deep link parsing and stale token race protection', () {
+    test('normalizes subscription URLs, deep links, quotes, and query parameters', () {
+      const expected = 'a741eb322c3895821c5abdd4fe78b7b4';
+
+      expect(
+        ApiService.extractTokenFromUri(
+          Uri.parse(
+            'linkpc://sub?url=https%3A%2F%2Fvless.linkpc.net%2Fsub%2F$expected',
+          ),
+        ),
+        expected,
+      );
+      expect(
+        ApiService.extractTokenFromUri(
+          Uri.parse('linkpc://import?token=$expected'),
+        ),
+        expected,
+      );
+      expect(
+        ApiService.normalizeToken(
+          '"linkpc://sub?url=https%3A%2F%2Fvless.linkpc.net%2Fsub%2F$expected"',
+        ),
+        expected,
+      );
+      expect(
+        ApiService.normalizeToken(
+          'https://vless.linkpc.net/sub/$expected?format=singbox#Infinity',
+        ),
+        expected,
+      );
+      expect(ApiService.normalizeToken('  $expected  '), expected);
+    });
+
+    test('in-flight old token fetch cannot overwrite newly activated deep-link token', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const oldToken = '581730588c0d1a0be69c1bdbead04691';
+      const newToken = 'a741eb322c3895821c5abdd4fe78b7b4';
+
+      SharedPreferences.setMockInitialValues({
+        AppConstants.prefUserToken: oldToken,
+      });
+      await StorageService.init();
+      await StorageService.saveToken(oldToken);
+      ApiService.resetStateForTest();
+
+      final oldCompleter = Completer<http.Response>();
+      final staleFuture = expectLater(
+        ApiService.fetchProfile(
+          oldToken,
+          httpClient: _ControlledHttpClient((_) => oldCompleter.future),
+        ),
+        throwsA(isA<StaleProfileFetchException>()),
+      );
+
+      final activeNewBody = jsonEncode({
+        'outbounds': [
+          {'type': 'vless', 'tag': 'Infinity - XHTTP'},
+          {'type': 'direct', 'tag': 'direct'},
+        ],
+      });
+
+      final imported = await ApiService.activateToken(
+        'linkpc://sub?url=https%3A%2F%2Fvless.linkpc.net%2Fsub%2F$newToken',
+      );
+      expect(imported, newToken);
+      expect(StorageService.getToken(), newToken);
+
+      final freshProfile = await ApiService.fetchProfile(
+        newToken,
+        httpClient: _ControlledHttpClient(
+          (_) async => http.Response(
+            activeNewBody,
+            200,
+            headers: const {'Profile-Title': 'VLESS - Infinity'},
+          ),
+        ),
+      );
+      expect(freshProfile.token, newToken);
+      expect(freshProfile.isBlocked, isFalse);
+
+      // Complete stale request after new deep-link import finished
+      oldCompleter.complete(
+        http.Response('Subscription not found', 404),
+      );
+
+      await staleFuture;
+      expect(StorageService.getToken(), newToken);
+      expect(StorageService.getCachedConfig(), activeNewBody);
     });
   });
 }
